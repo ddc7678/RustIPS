@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <!-- Bell body and clapper follow the active theme. -->
+  <path d="M8 2.5C5.5 2.5 4 4.5 4 7V9L2.8 11.5H13.2L12 9V7C12 4.5 10.5 2.5 8 2.5Z"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linejoin="round"/>
+  <path d="M6.5 13.5A1.5 1.5 0 0 0 9.5 13.5"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"/>
+
+  <!-- Notification badge keeps the RustIPS red accent. -->
+  <circle cx="12.5" cy="3" r="2" fill="#bd101b" stroke="var(--panel)" stroke-width="0.25"/>
+</svg>

@@ -1,4 +1,4 @@
-//! Core domain types shared by detectors, the disposition engine, storage,
+//! Core domain types shared by detectors, the Rules Engine, storage,
 //! and the CLI.
 
 use std::net::IpAddr;
@@ -253,7 +253,7 @@ impl Detector {
                 "Account or privilege modification: useradd, usermod, userdel, groupadd, sudoers change or a new authorized_keys entry. Alert only."
             }
             Detector::Honeypot => {
-                "Honeypot port contact: a TCP SYN or UDP datagram from another host to any port listed in detection.honeypot_ports. Three contacts in the detection window trigger DET-26; the shipped disposition rule blocks after that threshold. The honeypot is disabled by default."
+                "Honeypot port contact: a TCP SYN or UDP datagram from another host to any port listed in detection.honeypot_ports. Three contacts in the detection window trigger DET-26; the shipped Rules Engine rule blocks after that threshold. The honeypot is disabled by default."
             }
             Detector::FirewallDrop => {
                 "Firewall default-drop: an inbound packet reached the final rule of the optional service firewall and was dropped or rejected. Fed by the nftables kernel log prefix, rate-limited at the firewall and cooldown-limited per source. Alert only by default; the packet is already denied."
@@ -421,7 +421,7 @@ pub struct Block {
     pub reason: String,
     pub detector: Option<Detector>,
     pub detection_id: Option<i64>,
-    /// Disposition rule that produced the action (FR-122).
+    /// Rules Engine rule that produced the action (FR-122).
     pub rule_id: Option<u32>,
     pub started_at: DateTime<Utc>,
     /// `None` = permanent.

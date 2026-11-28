@@ -52,6 +52,50 @@
     }
   });
 
+  // Escalation ladder editor: Remove drops a row from the list, Add step
+  // appends a blank row from the server-rendered template. Indices only ever
+  // grow, so removed rows leave gaps the server skips; Save submits the form.
+  var ladderRows = document.getElementById("ladder-rows");
+  if (ladderRows) {
+    var ladderCount = document.getElementById("ladder-row-count");
+    var ladderTemplate = document.getElementById("ladder-row-template");
+    var ladderAdd = document.querySelector("[data-ladder-add]");
+    var ladderMaxSteps = 32; // keep in sync with ladder::MAX_STEPS
+
+    function ladderRefresh() {
+      if (ladderAdd) {
+        ladderAdd.disabled =
+          ladderRows.querySelectorAll("tr").length >= ladderMaxSteps;
+      }
+    }
+
+    if (ladderAdd && ladderTemplate && ladderCount) {
+      ladderAdd.addEventListener("click", function () {
+        if (ladderRows.querySelectorAll("tr").length >= ladderMaxSteps) return;
+        var index = parseInt(ladderCount.value, 10) || 0;
+        var html = ladderTemplate.innerHTML.replace(/__INDEX__/g, String(index));
+        ladderRows.insertAdjacentHTML("beforeend", html);
+        ladderCount.value = String(index + 1);
+        ladderRefresh();
+        var added = ladderRows.lastElementChild;
+        var first = added ? added.querySelector("input") : null;
+        if (first) first.focus();
+      });
+    }
+
+    ladderRows.addEventListener("click", function (event) {
+      var button = event.target.closest
+        ? event.target.closest("[data-ladder-remove]")
+        : null;
+      if (!button) return;
+      var row = button.closest("tr");
+      if (row && row.parentNode) row.parentNode.removeChild(row);
+      ladderRefresh();
+    });
+
+    ladderRefresh();
+  }
+
   function fmt(n) {
     if (n === null || n === undefined) return "—";
     return Number(n).toLocaleString();
@@ -221,6 +265,62 @@
     ipDialog.addEventListener("click", function (event) {
       if (event.target === ipDialog && typeof ipDialog.close === "function") {
         ipDialog.close();
+      }
+    });
+  }
+
+  // Evidence dialog. Buttons are delegated so the 2-second table refresh can
+  // replace rows without losing an open evidence view.
+  var evidenceDialog = document.getElementById("evidence-dialog");
+  if (evidenceDialog) {
+    var evidenceBody = document.getElementById("evidence-dialog-body");
+    document.addEventListener("click", function (event) {
+      var trigger = event.target.closest
+        ? event.target.closest("[data-evidence-detection],[data-evidence-log]")
+        : null;
+      if (!trigger) return;
+      var url = null;
+      var detection = trigger.getAttribute("data-evidence-detection");
+      var log = trigger.getAttribute("data-evidence-log");
+      if (detection) url = "/api/evidence?detection=" + encodeURIComponent(detection);
+      else if (log) url = "/api/evidence?log=" + encodeURIComponent(log);
+      if (!url) return;
+      event.preventDefault();
+      if (evidenceBody) evidenceBody.textContent = "Loading…";
+      if (typeof evidenceDialog.showModal === "function") {
+        if (!evidenceDialog.open) evidenceDialog.showModal();
+      } else {
+        evidenceDialog.setAttribute("open", "");
+      }
+      fetch(url, {
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { Accept: "text/html" }
+      })
+        .then(function (response) {
+          if (response.redirected && response.url.indexOf("/login") !== -1) {
+            window.location = "/login";
+            return "";
+          }
+          if (!response.ok) throw new Error("http " + response.status);
+          return response.text();
+        })
+        .then(function (html) {
+          if (evidenceBody) evidenceBody.innerHTML = html;
+        })
+        .catch(function (error) {
+          if (evidenceBody) evidenceBody.textContent = "Could not load evidence: " + error.message;
+        });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-evidence-close]"), function (button) {
+      button.addEventListener("click", function () {
+        if (typeof evidenceDialog.close === "function") evidenceDialog.close();
+        else evidenceDialog.removeAttribute("open");
+      });
+    });
+    evidenceDialog.addEventListener("click", function (event) {
+      if (event.target === evidenceDialog && typeof evidenceDialog.close === "function") {
+        evidenceDialog.close();
       }
     });
   }

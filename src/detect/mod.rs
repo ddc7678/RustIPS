@@ -100,7 +100,7 @@ impl Engine {
         // DET-26: honeypot. Any TCP connection attempt or UDP datagram to a
         // configured honeypot port is suspicious by definition. The detector
         // fires only when the source reaches honeypot_hits contacts in the
-        // shared window, so the shipped disposition rule can require 3.
+        // shared window, so the shipped Rules Engine rule can require 3.
         if self.cfg.honeypot_enabled {
             let hit = match pkt.proto {
                 Proto::Tcp => pkt

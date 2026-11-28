@@ -186,7 +186,7 @@ fn ui_login_breakglass_and_manual_block() {
         evidence_log_id: Some(log_id),
         id: None,
     };
-    db.insert_detection(&det).unwrap();
+    let detection_id = db.insert_detection(&det).unwrap();
 
     let mut cfg = Config::parse(std::path::Path::new("test.toml"), DEFAULT_CONFIG_TOML).unwrap();
     cfg.web.port = 0;
@@ -278,10 +278,17 @@ fn ui_login_breakglass_and_manual_block() {
     assert!(dashboard.body.contains("side-nav"));
     assert!(dashboard.body.contains("Monitoring"));
     assert!(dashboard.body.contains("Detection"));
-    assert!(dashboard.body.contains("Disposition rules"));
+    assert!(dashboard.body.contains("Rules Engine"));
     assert!(dashboard.body.contains("Enforcement"));
     assert!(dashboard.body.contains("System"));
     assert!(dashboard.body.contains("class=\"nav-group\""));
+    assert!(dashboard.body.contains("class=\"nav-icon\""));
+    assert!(dashboard.body.contains("stroke=\"#bd101b\""));
+    // Every menu entry carries its own themed SVG icon.
+    assert_eq!(dashboard.body.matches("class=\"nav-icon\"").count(), 12);
+    // The three-color logo sits at the top of the menu beside the wordmark.
+    assert!(dashboard.body.contains("class=\"brand-logo\""));
+    assert!(dashboard.body.contains("stroke=\"#4da3ff\""));
     assert!(
         dashboard
             .body
@@ -317,6 +324,12 @@ fn ui_login_breakglass_and_manual_block() {
     assert!(ip_history.body.contains("name=\"minutes\" value=\"0\""));
     assert!(ip_history.body.contains("Country (ISO)"));
     assert!(ip_history.body.contains("country-US"));
+    assert!(ip_history.body.contains("data-evidence-detection="));
+    assert!(ip_history.body.contains("data-evidence-log="));
+    // Each section is a box with its own header bar.
+    assert_eq!(ip_history.body.matches("class=\"ip-section\"").count(), 6);
+    assert_eq!(ip_history.body.matches("ip-section-head").count(), 6);
+    assert!(ip_history.body.contains("WHOIS registration"));
     let unauth_history = get(port, "/api/ip?ip=203.0.113.7", None);
     assert_eq!(unauth_history.status, 303);
     assert!(unauth_history.headers.contains("Location: /login"));
@@ -372,18 +385,18 @@ fn ui_login_breakglass_and_manual_block() {
     assert_eq!(firewall.status, 200);
     assert!(firewall.body.contains("Service firewall is disabled"));
     assert!(firewall.body.contains("DET-27"));
-    assert!(firewall.body.contains("External System Services"));
-    assert!(firewall.body.contains("Internal System Services"));
-    assert!(firewall.body.contains("Active Drops"));
-    assert!(firewall.body.contains("Permanent Drops"));
-    assert!(firewall.body.contains("Admin Drops"));
+    assert!(firewall.body.contains("Public services"));
+    assert!(firewall.body.contains("Local services"));
+    assert!(firewall.body.contains("Temp blocks"));
+    assert!(firewall.body.contains("Perm blocks"));
+    assert!(firewall.body.contains("Admin drops"));
     assert!(firewall.body.contains("Honeypot"));
     let admin_tab = get(port, "/firewall?tab=admin", Some(&cookie));
     assert!(admin_tab.body.contains("Admin drops"));
     let services_tab = get(port, "/firewall?tab=external", Some(&cookie));
-    assert!(services_tab.body.contains("External system services"));
+    assert!(services_tab.body.contains("Public services"));
     let internal_tab = get(port, "/firewall?tab=internal", Some(&cookie));
-    assert!(internal_tab.body.contains("Internal system services"));
+    assert!(internal_tab.body.contains("Local services"));
     let honeypot_tab = get(port, "/firewall?tab=honeypot", Some(&cookie));
     assert!(honeypot_tab.body.contains("Honeypot ports"));
     assert!(firewall.body.contains("state-toggle"));
@@ -492,7 +505,7 @@ fn ui_login_breakglass_and_manual_block() {
     // it dropped and acknowledged.
     let services_page = get(port, "/firewall?tab=external", Some(&cookie));
     assert_eq!(services_page.status, 200);
-    assert!(services_page.body.contains("External system services"));
+    assert!(services_page.body.contains("Public services"));
     let services = Db::open(&layout.db).unwrap().firewall_services().unwrap();
     let service = services
         .iter()
@@ -932,6 +945,38 @@ fn ui_login_breakglass_and_manual_block() {
     let detected = get(port, "/detections", Some(&cookie));
     assert_eq!(detected.status, 200);
     assert!(!detected.body.contains("<script>alert"));
+    assert!(
+        detected
+            .body
+            .contains("aria-label=\"Detection threat level\"")
+    );
+    assert!(detected.body.contains("severity=critical"));
+    assert!(detected.body.contains("severity=warning"));
+    assert!(detected.body.contains("severity=info"));
+    assert!(detected.body.contains("data-evidence-detection="));
+    let info_detections = get(port, "/detections?severity=info", Some(&cookie));
+    assert!(info_detections.body.contains("data-evidence-detection="));
+    let critical_detections = get(port, "/detections?severity=critical", Some(&cookie));
+    assert!(
+        !critical_detections
+            .body
+            .contains("data-evidence-detection=")
+    );
+    let evidence = get(
+        port,
+        &format!("/api/evidence?detection={detection_id}"),
+        Some(&cookie),
+    );
+    assert_eq!(evidence.status, 200);
+    assert!(evidence.body.contains("Stored metadata"));
+    assert!(evidence.body.contains("sshd.invalid_user"));
+    assert!(evidence.body.contains("Linked log event"));
+    assert!(!evidence.body.contains("<script>alert(1)</script>"));
+    assert!(
+        evidence
+            .body
+            .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    );
 
     // The Logs page shows the event and its detection, and escapes markup.
     let logs = get(port, "/logs", Some(&cookie));
@@ -940,6 +985,8 @@ fn ui_login_breakglass_and_manual_block() {
     assert!(logs.body.contains("this process:"));
     assert!(logs.body.contains("sshd.invalid_user"));
     assert!(logs.body.contains("DET-16"));
+    assert!(logs.body.contains("data-ip=\"203.0.113.7\""));
+    assert!(!logs.body.contains("&lt;button"));
     assert!(!logs.body.contains("<script>alert(1)</script>"));
     assert!(logs.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
@@ -952,9 +999,12 @@ fn ui_login_breakglass_and_manual_block() {
     // Rules pages and a validated save.
     let rules = get(port, "/rules", Some(&cookie));
     assert_eq!(rules.status, 200);
-    assert!(rules.body.contains("Disposition rules"));
+    assert!(rules.body.contains("Rules Engine"));
     assert!(rules.body.contains("Packet detections escalate"));
     assert!(rules.body.contains("class=\"rules-table\""));
+    assert!(rules.body.contains("<th>Actions</th>"));
+    assert!(rules.body.contains("/rules/edit?id="));
+    assert!(rules.body.contains("/rules/delete"));
     assert!(rules.body.contains("state-toggle"));
     assert!(get(port, "/rules/new", Some(&cookie)).status == 200);
     assert!(get(port, "/rules/check", Some(&cookie)).status == 200);
@@ -1061,6 +1111,107 @@ fn ui_login_breakglass_and_manual_block() {
     let settings = get(port, "/settings", Some(&cookie));
     assert_eq!(settings.status, 200);
     assert!(settings.body.contains("Webhook alerts"));
+
+    // Escalation ladder editor: the configured defaults render as rows with
+    // Remove buttons, Add step appends from a template, and Save applies the
+    // table. A custom table is stored, versioned and applied, then reset.
+    assert!(settings.body.contains("Escalation ladder"));
+    assert!(settings.body.contains("name=\"strike_0\""));
+    assert!(settings.body.contains("name=\"unit_0\""));
+    assert!(settings.body.contains("data-ladder-remove"));
+    assert!(settings.body.contains("data-ladder-add"));
+    assert!(settings.body.contains("id=\"ladder-row-template\""));
+    assert!(settings.body.contains("Save ladder"));
+    let version_before = Db::open(&layout.db).unwrap().rules_version().unwrap();
+    let ladder_save = post(
+        port,
+        "/settings/ladder",
+        &format!(
+            "rows=3&strike_0=1&value_0=30&unit_0=minutes\
+             &strike_1=2&value_1=2&unit_1=hours\
+             &strike_2=4&value_2=&unit_2=permanent&csrf={csrf_token}"
+        ),
+        Some(&cookie),
+    );
+    assert_eq!(ladder_save.status, 303, "{}", ladder_save.headers);
+    assert!(
+        ladder_save
+            .headers
+            .contains("Location: /settings?notice=ladder_saved")
+    );
+    let db = Db::open(&layout.db).unwrap();
+    let stored = rustips::ladder::load(&db).expect("custom ladder stored");
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[2].strike, 4);
+    assert!(db.rules_version().unwrap() > version_before);
+    let cfg = rustips::config::Config::parse(
+        std::path::Path::new("test.toml"),
+        rustips::config::DEFAULT_CONFIG_TOML,
+    )
+    .unwrap();
+    let effective = rustips::ladder::effective_steps(&db, &cfg);
+    assert_eq!(effective.len(), 4);
+    assert_eq!(effective[0].to_string(), "30m");
+    assert_eq!(effective[1].to_string(), "2h");
+    assert_eq!(effective[2].to_string(), "2h");
+    assert_eq!(effective[3].to_string(), "permanent");
+    drop(db);
+    let custom = get(port, "/settings", Some(&cookie));
+    assert!(custom.body.contains("custom"));
+
+    // Duplicate strikes are rejected and change nothing.
+    let bad_ladder = post(
+        port,
+        "/settings/ladder",
+        &format!(
+            "rows=2&strike_0=1&value_0=1&unit_0=hours\
+             &strike_1=1&value_1=2&unit_1=hours&csrf={csrf_token}"
+        ),
+        Some(&cookie),
+    );
+    assert_eq!(bad_ladder.status, 303);
+    assert!(
+        bad_ladder
+            .headers
+            .contains("Location: /settings?notice=ladder_invalid")
+    );
+    assert_eq!(
+        rustips::ladder::load(&Db::open(&layout.db).unwrap())
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Removing a row in the browser leaves a gap in the indexed fields; the
+    // server skips the empty index and keeps the remaining rows.
+    let sparse = post(
+        port,
+        "/settings/ladder",
+        &format!(
+            "rows=3&strike_0=1&value_0=30&unit_0=minutes\
+             &strike_2=4&value_2=&unit_2=permanent&csrf={csrf_token}"
+        ),
+        Some(&cookie),
+    );
+    assert_eq!(sparse.status, 303);
+    let sparse_steps = rustips::ladder::load(&Db::open(&layout.db).unwrap()).unwrap();
+    assert_eq!(sparse_steps.len(), 2);
+    assert_eq!(sparse_steps[0].strike, 1);
+    assert_eq!(sparse_steps[1].strike, 4);
+
+    let ladder_reset = post(
+        port,
+        "/settings/ladder/reset",
+        &format!("csrf={csrf_token}"),
+        Some(&cookie),
+    );
+    assert_eq!(ladder_reset.status, 303);
+    assert!(
+        ladder_reset
+            .headers
+            .contains("Location: /settings?notice=ladder_reset")
+    );
+    assert!(rustips::ladder::load(&Db::open(&layout.db).unwrap()).is_none());
 
     let alerts = get(port, "/alerts", Some(&cookie));
     assert_eq!(alerts.status, 200);

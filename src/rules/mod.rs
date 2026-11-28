@@ -1,16 +1,22 @@
-//! Disposition rules (FR-120…FR-139).
+//! The Rules Engine (FR-120…FR-139).
+//!
+//! Every detector — packet, HTTP or host-log — submits its detections here
+//! through one common input, [`Evaluation`]: the detection itself, the source's
+//! strike [`History`] and the GeoIP/ASN enrichment. The engine assesses that
+//! data against every enabled rule, then applies a [`ThreatLevel`] and a single
+//! combined action ([`Decision`]).
 //!
 //! Rules are data: they are stored as JSON in SQLite, edited through the UI or
 //! imported from a document, and compiled into a validated in-memory set before
 //! use. Evaluation is **accumulating**, not first-match: every enabled rule that
-//! matches is collected, then the actions combine by severity — `allow` wins,
+//! matches is collected, then the actions combine by threat level — `allow` wins,
 //! then the longest block (permanent absorbs everything), then `alert`, then
-//! `tag`. Ties break on severity, priority and finally the lowest rule ID
+//! `tag`. Ties break on threat level, priority and finally the lowest rule ID
 //! (FR-121, FR-123).
 //!
 //! The engine itself never touches the database, the clock or nftables. The
-//! caller supplies a [`History`] snapshot and decides whether the resulting
-//! action is enforced, observed or dry-run.
+//! caller builds the [`Evaluation`] and decides whether the resulting action is
+//! enforced, observed or dry-run.
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,37 +25,41 @@ use crate::config::BlockDuration;
 use crate::model::{Detection, Detector, Proto};
 use crate::net::Cidr;
 
+/// Threat level applied by the winning rule: `info`, `warning` or `critical`.
+///
+/// Stored and serialized as `severity` (values `info`/`warning`/`critical`) so
+/// existing rule documents, database rows and webhook payloads stay valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum Severity {
+pub enum ThreatLevel {
     #[default]
     Info,
     Warning,
     Critical,
 }
 
-impl Severity {
+impl ThreatLevel {
     pub fn as_str(self) -> &'static str {
         match self {
-            Severity::Info => "info",
-            Severity::Warning => "warning",
-            Severity::Critical => "critical",
+            ThreatLevel::Info => "info",
+            ThreatLevel::Warning => "warning",
+            ThreatLevel::Critical => "critical",
         }
     }
 
-    pub fn parse(value: &str) -> Result<Severity, String> {
+    pub fn parse(value: &str) -> Result<ThreatLevel, String> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "info" => Ok(Severity::Info),
-            "warning" | "warn" => Ok(Severity::Warning),
-            "critical" | "crit" => Ok(Severity::Critical),
+            "info" => Ok(ThreatLevel::Info),
+            "warning" | "warn" => Ok(ThreatLevel::Warning),
+            "critical" | "crit" => Ok(ThreatLevel::Critical),
             other => Err(format!(
-                "severity must be info, warning or critical (got {other:?})"
+                "threat level must be info, warning or critical (got {other:?})"
             )),
         }
     }
 }
 
-/// One disposition rule. `id` 0 means "assign on save".
+/// One Rules Engine rule. `id` 0 means "assign on save".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     #[serde(default)]
@@ -61,8 +71,10 @@ pub struct Rule {
     pub enabled: bool,
     #[serde(default = "default_priority")]
     pub priority: i32,
+    /// Threat level applied when this rule wins. Serialized as `severity` for
+    /// compatibility with stored rule documents.
     #[serde(default)]
-    pub severity: Severity,
+    pub severity: ThreatLevel,
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
@@ -196,10 +208,10 @@ pub struct RuleMatch {
     pub last_seen_within: Option<String>,
     /// Free-form tags carried in detection metadata; all must be present.
     pub tags: Vec<String>,
-    /// ISO country codes from the disposition-only geo database.
+    /// ISO country codes from the Rules-Engine-only geo database.
     pub countries: Vec<String>,
     pub not_countries: Vec<String>,
-    /// Autonomous system numbers from the disposition-only ASN database.
+    /// Autonomous system numbers from the Rules-Engine-only ASN database.
     pub asns: Vec<u32>,
     pub not_asns: Vec<u32>,
     /// UTC weekdays (0 = Sunday … 6 = Saturday). Empty = any day.
@@ -400,7 +412,7 @@ impl RuleForm {
             .trim()
             .parse()
             .map_err(|_| format!("priority {:?} is not a number", self.priority))?;
-        let severity = Severity::parse(&self.severity)?;
+        let severity = ThreatLevel::parse(&self.severity)?;
         let min_count = parse_optional(&self.min_count, "min_count")?;
         let min_strikes = parse_optional(&self.min_strikes, "min_strikes")?;
         let days = split_list(&self.days)
@@ -547,7 +559,35 @@ pub struct History {
     pub last_strike_seen: Option<DateTime<Utc>>,
 }
 
-/// The combined result of every matching rule.
+/// The common assessment input every detector submits to the Rules Engine.
+///
+/// Packet, HTTP and host-log detectors all produce a [`Detection`]; the caller
+/// adds the source's strike [`History`] and the Rules-Engine-only GeoIP/ASN
+/// enrichment, and the engine assesses the three together. This keeps one
+/// evaluation path for every detector (FR-309).
+#[derive(Debug, Clone)]
+pub struct Evaluation<'a> {
+    pub detection: &'a Detection,
+    pub history: &'a History,
+    pub geo: &'a crate::geo::GeoInfo,
+}
+
+impl<'a> Evaluation<'a> {
+    pub fn new(
+        detection: &'a Detection,
+        history: &'a History,
+        geo: &'a crate::geo::GeoInfo,
+    ) -> Evaluation<'a> {
+        Evaluation {
+            detection,
+            history,
+            geo,
+        }
+    }
+}
+
+/// The combined result of every matching rule: the applied threat level and
+/// the single winning action.
 #[derive(Debug, Clone)]
 pub struct Decision {
     /// All matching rule IDs, in evaluation order (priority then ID).
@@ -556,8 +596,8 @@ pub struct Decision {
     pub rule_id: Option<u32>,
     /// The winning rule's name, for the audit log.
     pub rule_name: Option<String>,
-    /// The winning rule's severity (info when nothing matched).
-    pub severity: Severity,
+    /// The winning rule's threat level (info when nothing matched).
+    pub threat_level: ThreatLevel,
     pub action: DecisionAction,
     /// Tags contributed by matching `tag` rules, even when a block wins.
     pub tags: Vec<String>,
@@ -707,16 +747,15 @@ impl RuleSet {
         self.rules.is_empty()
     }
 
-    /// Evaluate every rule and combine the actions (FR-121/123).
-    pub fn evaluate(
-        &self,
-        det: &Detection,
-        history: &History,
-        geo: &crate::geo::GeoInfo,
-    ) -> Decision {
+    /// Assess one detector submission and combine the matching actions
+    /// (FR-121/123). Every detector reaches the engine through this one call.
+    pub fn evaluate(&self, eval: &Evaluation<'_>) -> Decision {
+        let det = eval.detection;
+        let history = eval.history;
+        let geo = eval.geo;
         let mut matched = Vec::new();
-        // id, duration, escalated, dry_run, severity
-        let mut block: Option<(u32, BlockDuration, bool, bool, Severity)> = None;
+        // id, duration, escalated, dry_run, threat_level
+        let mut block: Option<(u32, BlockDuration, bool, bool, ThreatLevel)> = None;
         let mut tags = Vec::new();
         let mut tag_rule = None;
         let mut allow_rule = None;
@@ -755,18 +794,18 @@ impl RuleSet {
                 matched,
                 rule_id: Some(id),
                 rule_name: self.name_of(id),
-                severity: self.severity_of(id),
+                threat_level: self.threat_level_of(id),
                 action: DecisionAction::Allow,
                 tags,
                 dry_run: false,
             };
         }
-        if let Some((id, duration, escalated, dry_run, severity)) = block {
+        if let Some((id, duration, escalated, dry_run, threat_level)) = block {
             return Decision {
                 matched,
                 rule_id: Some(id),
                 rule_name: self.name_of(id),
-                severity,
+                threat_level,
                 action: DecisionAction::Block {
                     duration,
                     escalated,
@@ -782,7 +821,7 @@ impl RuleSet {
                     matched,
                     rule_id: Some(rule_id),
                     rule_name: self.name_of(rule_id),
-                    severity: self.severity_of(rule_id),
+                    threat_level: self.threat_level_of(rule_id),
                     action: DecisionAction::Tag(tag.clone()),
                     tags,
                     dry_run: false,
@@ -794,21 +833,21 @@ impl RuleSet {
             matched,
             rule_id,
             rule_name: rule_id.and_then(|id| self.name_of(id)),
-            severity: rule_id
-                .map(|id| self.severity_of(id))
-                .unwrap_or(Severity::Info),
+            threat_level: rule_id
+                .map(|id| self.threat_level_of(id))
+                .unwrap_or(ThreatLevel::Info),
             action: DecisionAction::Alert,
             tags,
             dry_run: false,
         }
     }
 
-    fn severity_of(&self, id: u32) -> Severity {
+    fn threat_level_of(&self, id: u32) -> ThreatLevel {
         self.rules
             .iter()
             .find(|rule| rule.rule.id == id)
             .map(|rule| rule.rule.severity)
-            .unwrap_or(Severity::Info)
+            .unwrap_or(ThreatLevel::Info)
     }
 
     fn name_of(&self, id: u32) -> Option<String> {
@@ -864,7 +903,7 @@ pub fn default_rule_documents() -> Vec<Rule> {
             description: "DET-16/21/23 escalate through the configured ladder.".into(),
             enabled: true,
             priority: 200,
-            severity: Severity::Critical,
+            severity: ThreatLevel::Critical,
             dry_run: false,
             when: RuleMatch {
                 detectors: log_block,
@@ -878,7 +917,7 @@ pub fn default_rule_documents() -> Vec<Rule> {
             description: "DET-17 is visible but never auto-blocks.".into(),
             enabled: true,
             priority: 200,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: false,
             when: RuleMatch {
                 detectors: log_alert,
@@ -892,7 +931,7 @@ pub fn default_rule_documents() -> Vec<Rule> {
             description: "DET-01…15 escalate through the configured ladder.".into(),
             enabled: true,
             priority: 100,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: false,
             when: RuleMatch {
                 detectors: packet,
@@ -906,7 +945,7 @@ pub fn default_rule_documents() -> Vec<Rule> {
             description: "DET-20 long-window low-rate port scan; alert only by default.".into(),
             enabled: true,
             priority: 150,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: false,
             when: RuleMatch {
                 detectors: vec!["DET-20".into()],
@@ -920,7 +959,7 @@ pub fn default_rule_documents() -> Vec<Rule> {
             description: "Catch-all for detectors without a specific rule; alert only.".into(),
             enabled: true,
             priority: 0,
-            severity: Severity::Info,
+            severity: ThreatLevel::Info,
             dry_run: false,
             when: RuleMatch::default(),
             action: RuleAction::Alert,
@@ -933,7 +972,7 @@ pub fn default_rule_documents() -> Vec<Rule> {
                     .into(),
             enabled: true,
             priority: 250,
-            severity: Severity::Critical,
+            severity: ThreatLevel::Critical,
             dry_run: false,
             when: RuleMatch {
                 detectors: vec!["DET-26".into()],
@@ -950,7 +989,7 @@ pub fn default_rule_documents() -> Vec<Rule> {
                     .into(),
             enabled: true,
             priority: 160,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: false,
             when: RuleMatch {
                 detectors: vec!["DET-27".into()],
@@ -963,7 +1002,7 @@ pub fn default_rule_documents() -> Vec<Rule> {
     rules
 }
 
-/// Example country/ASN disposition rules. They are **disabled** by default
+/// Example country/ASN Rules Engine rules. They are **disabled** by default
 /// (FR-138: no country rule is enabled by default) and are intended to be
 /// loaded through the UI/CLI, reviewed, then enabled one at a time.
 pub fn sample_geo_rules() -> Vec<Rule> {
@@ -976,7 +1015,7 @@ pub fn sample_geo_rules() -> Vec<Rule> {
                     .into(),
             enabled: false,
             priority: 300,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: false,
             when: RuleMatch {
                 countries: vec!["CN".into()],
@@ -992,7 +1031,7 @@ pub fn sample_geo_rules() -> Vec<Rule> {
                     .into(),
             enabled: false,
             priority: 280,
-            severity: Severity::Critical,
+            severity: ThreatLevel::Critical,
             dry_run: false,
             when: RuleMatch {
                 countries: vec!["CN".into(), "RU".into(), "KP".into(), "IR".into()],
@@ -1010,7 +1049,7 @@ pub fn sample_geo_rules() -> Vec<Rule> {
                     .into(),
             enabled: false,
             priority: 400,
-            severity: Severity::Info,
+            severity: ThreatLevel::Info,
             dry_run: false,
             when: RuleMatch {
                 asns: vec![13335, 15169],
@@ -1026,7 +1065,7 @@ pub fn sample_geo_rules() -> Vec<Rule> {
                     .into(),
             enabled: false,
             priority: 260,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: false,
             when: RuleMatch {
                 asns: vec![16509, 14618, 8075],
@@ -1044,7 +1083,7 @@ pub fn sample_geo_rules() -> Vec<Rule> {
                     .into(),
             enabled: false,
             priority: 200,
-            severity: Severity::Info,
+            severity: ThreatLevel::Info,
             dry_run: false,
             when: RuleMatch {
                 not_countries: vec![
@@ -1177,7 +1216,7 @@ impl CompiledRule {
 }
 
 fn consider_block(
-    current: &mut Option<(u32, BlockDuration, bool, bool, Severity)>,
+    current: &mut Option<(u32, BlockDuration, bool, bool, ThreatLevel)>,
     compiled: &CompiledRule,
     id: u32,
     duration: BlockDuration,
@@ -1497,6 +1536,16 @@ mod tests {
         ]
     }
 
+    /// Submit one detection through the common Rules Engine input.
+    fn assess(
+        set: &RuleSet,
+        det: &Detection,
+        history: &History,
+        geo: &crate::geo::GeoInfo,
+    ) -> Decision {
+        set.evaluate(&Evaluation::new(det, history, geo))
+    }
+
     fn det(detector: Detector) -> Detection {
         Detection {
             detector,
@@ -1519,7 +1568,8 @@ mod tests {
         let set = RuleSet::defaults(&ladder());
         let history = History::default();
 
-        let out = set.evaluate(
+        let out = assess(
+            &set,
             &det(Detector::VerticalScan),
             &history,
             &crate::geo::GeoInfo::default(),
@@ -1533,7 +1583,8 @@ mod tests {
             }
         );
 
-        let out = set.evaluate(
+        let out = assess(
+            &set,
             &det(Detector::Honeypot),
             &history,
             &crate::geo::GeoInfo::default(),
@@ -1547,7 +1598,8 @@ mod tests {
             }
         );
 
-        let out = set.evaluate(
+        let out = assess(
+            &set,
             &det(Detector::SshSuccessAfterFailures),
             &history,
             &crate::geo::GeoInfo::default(),
@@ -1555,7 +1607,8 @@ mod tests {
         assert_eq!(out.action, DecisionAction::Alert);
         assert_eq!(out.rule_id, Some(2));
 
-        let out = set.evaluate(
+        let out = assess(
+            &set,
             &det(Detector::SshAuthFailures),
             &history,
             &crate::geo::GeoInfo::default(),
@@ -1578,7 +1631,7 @@ mod tests {
                 description: String::new(),
                 enabled: true,
                 priority: 100,
-                severity: Severity::Info,
+                severity: ThreatLevel::Info,
                 dry_run: false,
                 when: RuleMatch::default(),
                 action: RuleAction::BlockTemp {
@@ -1591,7 +1644,7 @@ mod tests {
                 description: String::new(),
                 enabled: true,
                 priority: 100,
-                severity: Severity::Info,
+                severity: ThreatLevel::Info,
                 dry_run: false,
                 when: RuleMatch::default(),
                 action: RuleAction::BlockTemp {
@@ -1604,14 +1657,15 @@ mod tests {
                 description: String::new(),
                 enabled: true,
                 priority: 50,
-                severity: Severity::Info,
+                severity: ThreatLevel::Info,
                 dry_run: false,
                 when: RuleMatch::default(),
                 action: RuleAction::Allow,
             },
         ];
         let set = RuleSet::compile(rules, &ladder()).unwrap();
-        let out = set.evaluate(
+        let out = assess(
+            &set,
             &det(Detector::VerticalScan),
             &History::default(),
             &crate::geo::GeoInfo::default(),
@@ -1627,7 +1681,7 @@ mod tests {
             description: String::new(),
             enabled: true,
             priority: 100,
-            severity: Severity::Critical,
+            severity: ThreatLevel::Critical,
             dry_run: false,
             when: RuleMatch {
                 min_count: Some(10),
@@ -1638,7 +1692,8 @@ mod tests {
             },
         }];
         let set = RuleSet::compile(rules, &ladder()).unwrap();
-        let out = set.evaluate(
+        let out = assess(
+            &set,
             &det(Detector::VerticalScan),
             &History {
                 strikes: 1,
@@ -1672,7 +1727,7 @@ mod tests {
             description: String::new(),
             enabled: true,
             priority: 100,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: false,
             when,
             action: RuleAction::Alert,
@@ -1683,24 +1738,39 @@ mod tests {
         d.last_seen = monday;
         d.first_seen = monday;
         assert_eq!(
-            set.evaluate(&d, &History::default(), &crate::geo::GeoInfo::default())
-                .action,
+            assess(
+                &set,
+                &d,
+                &History::default(),
+                &crate::geo::GeoInfo::default()
+            )
+            .action,
             DecisionAction::Alert
         );
         d.last_seen = Utc.with_ymd_and_hms(2026, 11, 16, 20, 30, 0).unwrap();
         assert!(
-            set.evaluate(&d, &History::default(), &crate::geo::GeoInfo::default())
-                .matched
-                .is_empty()
+            assess(
+                &set,
+                &d,
+                &History::default(),
+                &crate::geo::GeoInfo::default()
+            )
+            .matched
+            .is_empty()
         );
 
         rule.when.sources = vec!["198.51.100.0/24".into()];
         let set = RuleSet::compile(vec![rule], &ladder()).unwrap();
         d.last_seen = monday;
         assert!(
-            set.evaluate(&d, &History::default(), &crate::geo::GeoInfo::default())
-                .matched
-                .is_empty()
+            assess(
+                &set,
+                &d,
+                &History::default(),
+                &crate::geo::GeoInfo::default()
+            )
+            .matched
+            .is_empty()
         );
     }
 
@@ -1712,7 +1782,7 @@ mod tests {
             description: String::new(),
             enabled: true,
             priority: 100,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: true,
             when: RuleMatch::default(),
             action: RuleAction::BlockTemp {
@@ -1720,7 +1790,8 @@ mod tests {
             },
         }];
         let set = RuleSet::compile(rules, &ladder()).unwrap();
-        let out = set.evaluate(
+        let out = assess(
+            &set,
             &det(Detector::VerticalScan),
             &History::default(),
             &crate::geo::GeoInfo::default(),
@@ -1736,7 +1807,7 @@ mod tests {
             description: String::new(),
             enabled: true,
             priority: 100,
-            severity: Severity::Info,
+            severity: ThreatLevel::Info,
             dry_run: false,
             when: RuleMatch {
                 detectors: vec!["DET-99".into()],
@@ -1760,13 +1831,14 @@ mod tests {
             description: String::new(),
             enabled: false,
             priority: 100,
-            severity: Severity::Info,
+            severity: ThreatLevel::Info,
             dry_run: false,
             when: RuleMatch::default(),
             action: RuleAction::BlockPermanent,
         }];
         let set = RuleSet::compile(rules, &ladder()).unwrap();
-        let out = set.evaluate(
+        let out = assess(
+            &set,
             &det(Detector::VerticalScan),
             &History::default(),
             &crate::geo::GeoInfo::default(),
@@ -1783,7 +1855,7 @@ mod tests {
             description: "desc".into(),
             enabled: true,
             priority: 75,
-            severity: Severity::Critical,
+            severity: ThreatLevel::Critical,
             dry_run: true,
             when: RuleMatch {
                 detectors: vec!["DET-16".into()],
@@ -1850,7 +1922,7 @@ mod tests {
             description: String::new(),
             enabled: true,
             priority: 100,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run: false,
             when: RuleMatch {
                 countries: vec!["CN".into()],
@@ -1863,7 +1935,7 @@ mod tests {
         let detection = det(Detector::VerticalScan);
         let no_geo = crate::geo::GeoInfo::default();
         assert!(
-            set.evaluate(&detection, &History::default(), &no_geo)
+            assess(&set, &detection, &History::default(), &no_geo)
                 .matched
                 .is_empty()
         );
@@ -1873,7 +1945,7 @@ mod tests {
             asn: Some(64_500),
         };
         assert_eq!(
-            set.evaluate(&detection, &History::default(), &cn).action,
+            assess(&set, &detection, &History::default(), &cn).action,
             DecisionAction::Alert
         );
         let us = crate::geo::GeoInfo {
@@ -1881,7 +1953,7 @@ mod tests {
             asn: Some(64_500),
         };
         assert!(
-            set.evaluate(&detection, &History::default(), &us)
+            assess(&set, &detection, &History::default(), &us)
                 .matched
                 .is_empty()
         );

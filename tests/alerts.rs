@@ -13,7 +13,7 @@ use rustips::config::{Config, DEFAULT_CONFIG_TOML};
 use rustips::daemon::Stats;
 use rustips::db::Db;
 use rustips::model::{Detection, Detector, Proto};
-use rustips::rules::{Decision, DecisionAction, Severity};
+use rustips::rules::{Decision, DecisionAction, ThreatLevel};
 
 struct Server {
     url: String,
@@ -139,7 +139,7 @@ fn decision() -> Decision {
         matched: vec![3],
         rule_id: Some(3),
         rule_name: Some("Packet detections escalate".into()),
-        severity: Severity::Warning,
+        threat_level: ThreatLevel::Warning,
         action: DecisionAction::Alert,
         tags: Vec::new(),
         dry_run: false,

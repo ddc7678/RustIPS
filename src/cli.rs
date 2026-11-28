@@ -160,13 +160,13 @@ enum Cmd {
         cmd: LogsCmd,
     },
 
-    /// Inspect and validate the disposition rules.
+    /// Inspect and validate the Rules Engine rules.
     Rules {
         #[command(subcommand)]
         cmd: RulesCmd,
     },
 
-    /// Manage the disposition-only GeoIP/ASN database.
+    /// Manage the Rules-Engine-only GeoIP/ASN database.
     Geo {
         #[command(subcommand)]
         cmd: GeoCmd,
@@ -858,7 +858,8 @@ fn cmd_check(layout: &Layout) -> Result<()> {
             println!("database: OK ({n} active blocks)");
             match db.list_rules() {
                 Ok(rules) if !rules.is_empty() => {
-                    match RuleSet::compile(rules, &cfg.ladder.steps) {
+                    let ladder = crate::ladder::effective_steps(&db, &cfg);
+                    match RuleSet::compile(rules, &ladder) {
                         Ok(set) => println!("rules:    OK ({} rules)", set.len()),
                         Err(errors) => {
                             for error in errors {
@@ -1145,7 +1146,8 @@ fn cmd_rules_check(layout: &Layout) -> Result<()> {
         println!("rules: none stored; the shipped defaults will apply on start");
         return Ok(());
     }
-    match RuleSet::compile(rules, &cfg.ladder.steps) {
+    let ladder = crate::ladder::effective_steps(&db, &cfg);
+    match RuleSet::compile(rules, &ladder) {
         Ok(set) => {
             println!("rules: OK ({} rules)", set.len());
             Ok(())
@@ -1881,7 +1883,8 @@ fn cmd_import(layout: &Layout, file: &Path) -> Result<()> {
     // Validate the whole rule set before changing anything. Exports from
     // 0.3.0 have no rules; those leave the current rules untouched.
     if !export.rules.is_empty() {
-        if let Err(errors) = RuleSet::compile(export.rules.clone(), &cfg.ladder.steps) {
+        let ladder = crate::ladder::effective_steps(&db, &cfg);
+        if let Err(errors) = RuleSet::compile(export.rules.clone(), &ladder) {
             let detail = errors
                 .iter()
                 .map(|error| error.to_string())

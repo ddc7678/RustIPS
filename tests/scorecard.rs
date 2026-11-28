@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use rustips::config::{
     BlockDuration, Config, DEFAULT_CONFIG_TOML, Detection as DetectionCfg, LogDetection, Mode,
 };
-use rustips::daemon::{Stats, record_detection};
+use rustips::daemon::{Stats, process_detection};
 use rustips::db::Db;
 use rustips::decode::Packet;
 use rustips::decode::{TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN, TcpInfo, UdpInfo};
@@ -493,7 +493,7 @@ fn scorecard() {
         benign_alerts += log_engine.observe(event).len();
     }
 
-    // Disposition in enforce mode: every non-alert-only detector must produce
+    // Rules Engine in enforce mode: every non-alert-only detector must produce
     // a block; alert-only detectors must not.
     let dir = std::env::temp_dir().join(format!(
         "rustips-scorecard-{}-{}",
@@ -501,18 +501,15 @@ fn scorecard() {
         Utc::now().timestamp_nanos_opt().unwrap()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut disposition_cfg =
-        Config::parse(std::path::Path::new("scorecard.toml"), DEFAULT_CONFIG_TOML)
-            .expect("default config");
-    disposition_cfg.mode = Mode::Enforce;
+    let mut engine_cfg = Config::parse(std::path::Path::new("scorecard.toml"), DEFAULT_CONFIG_TOML)
+        .expect("default config");
+    engine_cfg.mode = Mode::Enforce;
     let db = Db::open(&dir.join("db")).unwrap();
-    let rules: RulesHandle = Arc::new(RwLock::new(RuleSet::defaults(
-        &disposition_cfg.ladder.steps,
-    )));
+    let rules: RulesHandle = Arc::new(RwLock::new(RuleSet::defaults(&engine_cfg.ladder.steps)));
     let geo = rustips::geo::empty_handle();
     let enforcer: Arc<dyn Enforcer> = Arc::new(DryRunEnforcer);
     let stats = Arc::new(Stats::new());
-    let mut disposition_blocked = 0usize;
+    let mut engine_blocked = 0usize;
     let mut expected_blocks = 0usize;
     for (i, detector) in Detector::ALL.iter().enumerate() {
         let src = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 100 + i as u8));
@@ -538,9 +535,9 @@ fn scorecard() {
             evidence_log_id: None,
             id: None,
         };
-        record_detection(
+        process_detection(
             &db,
-            &disposition_cfg,
+            &engine_cfg,
             &[],
             &enforcer,
             &stats,
@@ -555,7 +552,7 @@ fn scorecard() {
             assert!(!blocked_now, "{detector} is alert-only but blocked");
         } else {
             assert!(blocked_now, "{detector} did not produce a block");
-            disposition_blocked += 1;
+            engine_blocked += 1;
             expected_blocks += 1;
         }
     }
@@ -581,7 +578,7 @@ fn scorecard() {
         if ladder_ok { "PASS" } else { "MISS" }
     );
     println!(
-        "disposition: {disposition_blocked}/{expected_blocks} block-producing detectors blocked; alert-only detectors stayed alert-only"
+        "rules engine: {engine_blocked}/{expected_blocks} block-producing detectors blocked; alert-only detectors stayed alert-only"
     );
 
     let report = serde_json::json!({
@@ -596,8 +593,8 @@ fn scorecard() {
         "benign_alerts": benign_alerts,
         "benign_blocks": 0,
         "det18_ladder": ladder_ok,
-        "disposition_blocked": disposition_blocked,
-        "disposition_expected_blocks": expected_blocks,
+        "rules_engine_blocked": engine_blocked,
+        "rules_engine_expected_blocks": expected_blocks,
     });
     let _ = std::fs::create_dir_all("target");
     std::fs::write(

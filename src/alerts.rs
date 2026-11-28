@@ -22,13 +22,13 @@ use crate::db::{AlertJob, Db};
 use crate::error::{Error, Result};
 use crate::geo::GeoInfo;
 use crate::model::Detection;
-use crate::rules::{Decision, Severity};
+use crate::rules::{Decision, ThreatLevel};
 
-fn rank(severity: Severity) -> u8 {
-    match severity {
-        Severity::Info => 1,
-        Severity::Warning => 2,
-        Severity::Critical => 3,
+fn rank(level: ThreatLevel) -> u8 {
+    match level {
+        ThreatLevel::Info => 1,
+        ThreatLevel::Warning => 2,
+        ThreatLevel::Critical => 3,
     }
 }
 
@@ -62,7 +62,8 @@ pub fn enqueue_detection(
         "detection_id": det.id,
         "detector": det.detector.as_str(),
         "detector_title": det.detector.title(),
-        "severity": decision.severity.as_str(),
+        // Wire key stays `severity` for webhook compatibility.
+        "severity": decision.threat_level.as_str(),
         "src": det.src.to_string(),
         "dst": det.dst.map(|dst| dst.to_string()),
         "dst_port": det.dst_port,
@@ -86,7 +87,7 @@ pub fn enqueue_detection(
         if !target.events_allows("detection") {
             continue;
         }
-        if rank(decision.severity) < min_rank(&target.min_severity) {
+        if rank(decision.threat_level) < min_rank(&target.min_severity) {
             continue;
         }
         let bucket = now.timestamp().max(0) / target.rate_limit_secs.max(1) as i64;

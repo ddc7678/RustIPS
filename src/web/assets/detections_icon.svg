@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <!-- Magnifier lens and handle follow the active theme. -->
+  <circle cx="7" cy="7" r="4.5"
+          stroke="currentColor"
+          stroke-width="1.5"/>
+  <line x1="10.4" y1="10.4" x2="13.5" y2="13.5"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"/>
+
+  <!-- The detected node keeps the RustIPS red accent. -->
+  <circle cx="7" cy="7" r="1.75" fill="#bd101b"/>
+</svg>

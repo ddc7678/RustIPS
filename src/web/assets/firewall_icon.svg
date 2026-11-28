@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <!-- Shield outline and brick joints follow the active theme. -->
+  <path d="M8 1.5L13.5 3.5V7.75C13.5 11.15 11.15 13.75 8 14.75C4.85 13.75 2.5 11.15 2.5 7.75V3.5L8 1.5Z"
+        fill="currentColor"
+        fill-opacity="0.14"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linejoin="round"/>
+
+  <line x1="3.5" y1="6.5" x2="12.5" y2="6.5" stroke="currentColor" stroke-width="1.2"/>
+  <line x1="4" y1="9.5" x2="12" y2="9.5" stroke="currentColor" stroke-width="1.2"/>
+  <line x1="8" y1="3.5" x2="8" y2="6.5" stroke="currentColor" stroke-width="1.2"/>
+  <line x1="6" y1="6.5" x2="6" y2="9.5" stroke="currentColor" stroke-width="1.2"/>
+  <line x1="10" y1="6.5" x2="10" y2="9.5" stroke="currentColor" stroke-width="1.2"/>
+  <line x1="8" y1="9.5" x2="8" y2="12.5" stroke="currentColor" stroke-width="1.2"/>
+
+  <!-- Active-protection node keeps the RustIPS red accent. -->
+  <circle cx="13" cy="3.5" r="2" fill="#bd101b" stroke="var(--panel)" stroke-width="0.25"/>
+</svg>

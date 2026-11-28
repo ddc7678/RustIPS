@@ -86,9 +86,25 @@ button.ip-link:hover { background: transparent; border-bottom-style: solid; text
   height: 100vh;
   overflow-y: auto;
 }
-.sidebar .brand { display: block; padding: 2px 8px; }
+.sidebar .brand { display: flex; align-items: center; gap: 8px; padding: 2px 8px; }
+.brand-logo svg { width: 28px; height: 28px; display: block; }
 .sidebar nav { display: flex; flex-direction: column; flex: none; gap: 12px; }
-.sidebar nav a { padding: 8px 10px; }
+.sidebar nav a {
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.nav-icon {
+  display: inline-flex;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+}
+.nav-icon svg { width: 24px; height: 24px; display: block; }
+.nav-label { min-width: 0; }
 .nav-group { border-radius: var(--radius); }
 .nav-links { display: flex; flex-direction: column; gap: 2px; padding-top: 2px; }
 .nav-head {
@@ -216,6 +232,16 @@ tbody tr:hover { background: var(--panel-2); }
   min-width: 180px;
   white-space: normal;
 }
+/* Keep Edit/History/Delete visible while the wide table scrolls sideways. */
+.rules-table th:nth-child(9),
+.rules-table td:nth-child(9) {
+  position: sticky;
+  right: 0;
+  background: var(--panel);
+  box-shadow: -8px 0 8px -6px rgba(0, 0, 0, .45);
+  white-space: nowrap;
+}
+.rules-table tbody tr:hover td:nth-child(9) { background: var(--panel-2); }
 
 .mono, code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
 code { background: var(--panel-2); padding: 1px 4px; border-radius: 4px; word-break: break-all; }
@@ -420,8 +446,52 @@ details code { display: block; margin-top: 6px; padding: 6px; }
   padding: 8px 10px;
 }
 .ip-summary > div > div { margin-top: 2px; font-weight: 600; }
-.ip-history h3 { margin-top: 18px; }
 .ip-history .banner { margin-bottom: 10px; }
+/* Each IP-history section is a box with its own header bar. */
+.ip-section {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  margin-top: 14px;
+  overflow: hidden;
+}
+.ip-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.ip-section-head .hint {
+  margin: 0;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.ip-section-body { padding: 10px 12px; }
+.ip-section-body .ip-summary { margin: 0 0 10px; }
+.ip-section-body > p.hint:first-child { margin-top: 0; }
+.ip-section-body > p.hint:last-child { margin-bottom: 0; }
+.ip-section-body table { margin: 0; }
+.ip-section-body form.inline { margin-top: 10px; }
+.evidence-dialog { width: min(900px, calc(100vw - 32px)); }
+.evidence h3 { margin-top: 18px; }
+.evidence table th { width: 160px; white-space: nowrap; }
+.evidence pre.evidence-json,
+.evidence pre.evidence-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow-y: auto;
+}
 
 .system-grid {
   display: grid;

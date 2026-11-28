@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::config::Config;
-use crate::daemon::{Stats, record_detection};
+use crate::daemon::{Stats, process_detection};
 use crate::db::Db;
 use crate::enforce::Enforcer;
 use crate::geo::GeoHandle;
@@ -302,7 +302,9 @@ fn handle_line(
             event.id = Some(id);
             stats.log_events.fetch_add(1, Ordering::Relaxed);
             for det in engine.observe(&event) {
-                record_detection(db, cfg, allow, enforcer, stats, rules, geo, det, event.ts)?;
+                // Log detectors submit to the same Rules Engine entry point as
+                // packet detectors (FR-309).
+                process_detection(db, cfg, allow, enforcer, stats, rules, geo, det, event.ts)?;
             }
         }
         None => {

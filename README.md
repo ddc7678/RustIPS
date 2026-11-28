@@ -7,13 +7,14 @@ automated attacks, and blocks the source address at the firewall.
 **Project website:** <https://rustips.tech/> — product overview, screenshots and
 the design story.
 
-This repository currently contains **0.3.19**: the packet sensor, web UI,
+This repository currently contains **0.3.22**: the packet sensor, web UI,
 journald ingestion, rules platform, HTTP detectors, GeoIP/ASN enrichment,
 webhook alerting, slow-scan detection, the full-detector coverage gate, the
 distribution/first-run experience, a detector catalog with per-detector
 enable/disable, editable parameters with reset-to-default, collapsible
 grouped left-sidebar navigation, flash-free theme loading, an optional packet
-honeypot (DET-26), a per-source IP history dialog with country/ASN and a
+honeypot (DET-26), a per-source IP history dialog with country/ASN, WHOIS
+registration data for strike sources and a
 permanent-block action, dashboard CPU/memory/database-storage graphs with a
 24-hour history dialog, and GeoIP country badges beside source addresses with
 an editable default color and comma-separated per-country overrides. The single
@@ -27,18 +28,19 @@ File-only log sources and the optional eBPF/XDP capture path remain later work.
 
 ## Status
 
-| Area | 0.3.19 |
+| Area | 0.3.22 |
 |---|---|
 | Live capture (AF_PACKET) and pcap replay | yes |
 | Detectors | packet: DET-01…15, slow-scan DET-20 and honeypot DET-26 (block after 3); log: DET-16/17/21/23 and firewall DET-27 |
 | Host-log ingestion | journald via supervised `journalctl -f -o json`, cursor resume, bounded event store |
-| Disposition rules | data-driven rules with validation, revisions, dry-run, import/export, country/ASN conditions, disabled sample geo rules |
-| GeoIP / ASN | disposition-only compact range indexes, checksum-verified download, hot swap |
+| Rules Engine | every detector submits detections to one engine; data-driven rules with validation, revisions, dry-run, import/export, country/ASN conditions, disabled sample geo rules; pinned Edit/History/Delete actions column |
+| Escalation ladder | editable in Settings: strike number + duration value with minutes/hours/days/permanent unit per row; saved tables apply to every `escalate` action within a second, with reset to configured defaults |
+| GeoIP / ASN | Rules-Engine-only compact range indexes, checksum-verified download, hot swap |
 | Alerts | generic JSON webhook with a persisted bounded queue, dedupe, retries/backoff and health/metrics |
 | Escalating blocks | yes (1h → 24h → 48h → 7d → permanent by default), per-rule ladder overrides |
 | Enforcement | nftables only, `input` hook, daemon-owned expiry; optional default-deny service firewall |
-| Storage | SQLite (WAL), schema v12, daily detection aggregate, alert targets and queue, HTTP access fields, resource samples, firewall admin rules and service state |
-| Web UI | embedded, loopback by default, flash-free dark/light theme, collapsible blue-category left sidebar, single-button state toggles, live tables |
+| Storage | SQLite (WAL), schema v14, daily detection aggregate, alert targets and queue, HTTP access fields, resource samples, firewall admin rules and service state, WHOIS cache |
+| Web UI | embedded, loopback by default, flash-free dark/light theme, collapsible blue-category left sidebar with a themed SVG icon for every entry, single-button state toggles, live tables |
 | Authentication | PAM (`/etc/pam.d/rustips`) + `rustips-admin` group, break-glass token |
 | CLI | setup, check/config check, diagnose, run, status, block, unblock, allow, allowlist, detections, export, import, flush, auth test, auth breakglass, logs test, rules check/list/samples, geo update/status/lookup |
 | Observe mode | yes, and the default |
@@ -47,9 +49,10 @@ File-only log sources and the optional eBPF/XDP capture path remain later work.
 | Release candidate | security review, hardened unit, checksummed artefact, clean-install/upgrade/rollback and soak validation |
 | Detector catalog | `/detectors` lists every detector with live thresholds/paths and a green/red single-button state toggle; changes persist in SQLite and apply immediately |
 | Detection parameters | every threshold and path/login list is editable in the UI; overrides are validated/stored in SQLite, reset per field/group/all, and apply at daemon start |
-| Honeypot | optional DET-26 watches configured unused TCP/UDP ports; disabled by default, fires after 3 contacts and blocks through the shipped disposition rule |
-| Service firewall | optional default-deny layer in `/firewall` tabs: Active Drops (expiring blocks), Permanent Drops, Admin Drops (source/destination/protocol/port rules), External System Services (default allow, yellow new rows, per-service drop toggle), Internal System Services (loopback-only) and Honeypot (enable/threshold plus port add/edit/delete). Generates allow rules from listening/pinned/honeypot ports, then logs drops to DET-27 and drops/rejects the rest |
-| IP history | every source address is clickable and opens a dialog with country (ISO), ASN, detections, blocks, strikes and related log events, plus a permanent-block button |
+| Honeypot | optional DET-26 watches configured unused TCP/UDP ports; disabled by default, fires after 3 contacts and blocks through the shipped Rules Engine rule |
+| Service firewall | optional default-deny layer in `/firewall` tabs: Temp blocks (expiring blocks), Perm blocks, Admin drops (source/destination/protocol/port rules), Public services (default allow, yellow new rows, per-service drop toggle), Local services (loopback-only) and Honeypot (enable/threshold plus port add/edit/delete). Generates allow rules from listening/pinned/honeypot ports, then logs drops to DET-27 and drops/rejects the rest |
+| IP history | every source address is clickable and opens a dialog of boxed sections with header bars: Overview (country, ASN, totals), Detection history, Block history, Strike record, WHOIS registration and Related log events, plus a permanent-block button |
+| WHOIS | any source with a strike gets a registration lookup (IANA referral → RIR, TCP 43); network name, organisation, country, range and abuse contact are cached and shown in IP history; best-effort, refreshed every 7 days by default (`[whois]`) |
 | Country badges | when the GeoIP country index is loaded, source addresses show an ISO country tag; default is black with white text, with editable default and per-country colors in Settings |
 | Resource graphs | dashboard sparklines for process CPU %, RSS memory (MB) and database storage (MB); click for a 24-hour dialog |
 | File-only logs / eBPF-XDP | not yet; DET-23 works for access logs that reach the journal |
@@ -65,8 +68,10 @@ honeypot, 0.3.10 menu/state cleanup, 0.3.11 IP history, the 0.3.12
 Active-blocks fix, 0.3.13 resource graphs, the 0.3.14 disposition-rule layout fix,
 0.3.15 country badges, the 0.3.16 optional service firewall, the 0.3.17
 tabbed firewall, the 0.3.18 Active/Permanent Drops split, external/internal
-service split and yellow new-service rows, and the 0.3.19 Active Drops refresh
-fix are done. The
+service split and yellow new-service rows, the 0.3.19 Active Drops refresh
+fix, the 0.3.20 themed sidebar icons, the 0.3.21 severity tabs/evidence
+dialog and the 0.3.22 Rules Engine polish (WHOIS, escalation editor, full
+icon set, logo) are done. The
 next step is the 1.0 soak/entry criteria. See `requirements.md` §14 for the full table.
 
 ## Requirements
@@ -224,15 +229,15 @@ existing config, and roll back automatically if verification fails. See
 |---|---|
 | Dashboard | packets, throughput, detections/blocks per minute, active blocks, capture drops, uptime, recent detections, top sources and ports, CPU/memory/database sparklines |
 | Detections | detector filter, pagination, evidence, one-click 1-hour block, clickable source IP history and country badges |
-| Detectors | every detector with category, description, live thresholds/paths, editable parameters with per-field/group/all reset, default disposition and a green/red single-button state toggle |
+| Detectors | every detector with category, description, live thresholds/paths, editable parameters with per-field/group/all reset, default action and a green/red single-button state toggle |
 | Logs | journal/file origin filter, free-text search, parser, template, unit/identifier, priority, user, source IP, message, resulting detection, journal health and cursor-gap banner |
 | Active blocks | source, reason, detector, strike, remaining time, unblock; manual block form |
 | History | last 500 blocks with outcome and duration |
 | Strikes | repeat offenders, first/last seen, next penalty |
 | Allowlist | add/remove labelled CIDRs; implicit entries are read-only |
-| Disposition rules | list, create, edit and delete rules; green/red single-button enable/disable; country/ASN conditions; validation errors; revision history; import/export; dry-run against recent detections; GeoIP/ASN index status and manual check; sample geo rules |
+| Rules Engine | list, create, edit and delete rules; green/red single-button enable/disable; country/ASN conditions; validation errors; revision history; import/export; dry-run against recent detections with threat level and action; GeoIP/ASN index status and manual check; sample geo rules |
 | Alerts | add/edit/remove webhook targets; per-target URL, events, severity, timeout, retries, dedupe and queue cap; queue rows with payloads, retry/send-now/delete, clear finished, send a test alert |
-| Settings | bind/port, overrides, PAM service/group, users with access, timeouts, detection and ladder summary, honeypot enable/ports, country badge colors, webhook status, tunnel command |
+| Settings | bind/port, overrides, PAM service/group, users with access, timeouts, detection summary, escalation ladder editor (strike + duration + unit rows), honeypot enable/ports, country badge colors, webhook status, tunnel command |
 | Audit | every login, block, unblock, allowlist and settings change with actor |
 
 The dashboard polls every 2 seconds; the detections and blocks tables refresh a
@@ -261,7 +266,7 @@ Screenshots from the 0.3.14 release-candidate UI. Click an image for the full-si
 <tr>
 <td width="33%" valign="top"><a href="docs/screenshots/dashboard.png"><img src="docs/screenshots/dashboard.png" alt="RustIPS dashboard" width="100%"></a><br><sub><strong>Dashboard</strong> — traffic, detections, blocks and resource graphs.</sub></td>
 <td width="33%" valign="top"><a href="docs/screenshots/detectors.png"><img src="docs/screenshots/detectors.png" alt="RustIPS detector catalog" width="100%"></a><br><sub><strong>Detectors</strong> — 22 compiled detectors with live thresholds.</sub></td>
-<td width="33%" valign="top"><a href="docs/screenshots/disposition-rules.png"><img src="docs/screenshots/disposition-rules.png" alt="RustIPS disposition rules" width="100%"></a><br><sub><strong>Disposition rules</strong> — alert, tag, allow, block or escalate.</sub></td>
+<td width="33%" valign="top"><a href="docs/screenshots/disposition-rules.png"><img src="docs/screenshots/disposition-rules.png" alt="RustIPS Rules Engine" width="100%"></a><br><sub><strong>Rules Engine</strong> — alert, tag, allow, block or escalate.</sub></td>
 </tr>
 <tr>
 <td valign="top"><a href="docs/screenshots/detections.png"><img src="docs/screenshots/detections.png" alt="RustIPS detections" width="100%"></a><br><sub><strong>Detections</strong> — evidence and clickable source history.</sub></td>
@@ -321,7 +326,7 @@ for bind/port is CLI > environment > database (saved in Settings) > config file.
 * At most one event per `(detector, source)` per cooldown (default 60 s), but
   activity keeps counting for escalation.
 * Each detection is stored with its evidence (ports, counts, window, flags)
-  before any disposition.
+  and the threat level applied by the Rules Engine.
 * Log detectors use the same pipeline. DET-16 fires at 5 SSH failures / 10 min
   per source (one count per attempt, even when sshd writes two lines), DET-17
   when a success follows failures from that source, DET-21 at 5 PAM failures /
@@ -331,26 +336,35 @@ for bind/port is CLI > environment > database (saved in Settings) > config file.
 * Detections with no derivable source address use `0.0.0.0`, are recorded and
   audited as `detection.alert`, and never block. DET-17 and DET-20 are
   alert-only by design and never enter the strike ladder.
-* **Rules decide the action.** Every enabled rule is evaluated and all matches
-  accumulate. `allow` wins; otherwise the longest block wins (permanent is
-  absorbing), then alert, then tag. Ties break on severity, priority and the
-  lowest rule ID. A rule can be `dry_run`, and global observe mode always wins.
+* **The Rules Engine decides the action.** Every detector — packet, HTTP or
+  host-log — submits through one entry point with one common assessment input
+  (detection + strike history + GeoIP/ASN). Every enabled rule is evaluated and
+  all matches accumulate. `allow` wins; otherwise the longest block wins
+  (permanent is absorbing), then alert, then tag. Ties break on threat level,
+  priority and the lowest rule ID. A rule can be `dry_run`, and global observe
+  mode always wins.
   The shipped defaults escalate packet detectors, DET-16/21/23 and DET-26
   (honeypot after 3 contacts); DET-17/20 alert; anything else alerts.
 * Per-rule ladder overrides and fixed `block_temp` durations are supported. The
   daemon reloads a validated rule change within a second and keeps the
   last-good set if a reload fails; a failing rule set never leaves the host
   without rules.
+* The global escalation ladder is editable in **Settings**: each row maps a
+  strike number to a duration (value + minutes/hours/days/permanent). The saved
+  table replaces the configured `ladder.steps` for every `escalate` action
+  without its own override, applies within a second, and can be reset to the
+  configured defaults.
 * HTTP detectors parse clear-text requests on `detection.http_ports`. DET-12
   matches a configured bad path immediately; DET-11 fires on 20 unique paths or
   15 404/403 responses in 30 s; DET-13 on 10 401/403 responses on login paths
   in 60 s; DET-14 on 3 method/request-line anomalies in 60 s; DET-15 on 100
   requests in 10 s. Responses are correlated to requests; one request per
   connection is counted, so a keep-alive burst may undercount.
-* GeoIP/ASN data is disposition-only. It is looked up after a real detection and
-  feeds `countries`/`asns` rule conditions; it can never create a detection.
-  Without an index, country/ASN conditions simply do not match. Five disabled
-  sample geo rules are available from the Rules page or `rules samples`.
+* GeoIP/ASN data is used only by the Rules Engine. It is looked up after a real
+  detection and feeds `countries`/`asns` rule conditions; it can never create a
+  detection. Without an index, country/ASN conditions simply do not match. Five
+  disabled sample geo rules are available from the Rules Engine page or
+  `rules samples`.
 * DET-20 catches a low-and-slow scan: 30 unique destination ports in 10 minutes
   while staying at or below 10 ports in the shared 10-second window. It is
   alert-only in the shipped defaults; enable a block rule if required.
@@ -414,7 +428,7 @@ slow_scan_max_per_window = 10
 slow_scan_cooldown_secs = 600
 ```
 
-The `[geo]` section controls the disposition-only country/ASN indexes:
+The `[geo]` section controls the Rules-Engine-only country/ASN indexes:
 
 ```toml
 [geo]
@@ -430,6 +444,21 @@ only when a checksum changed, verifies them, builds compact indexes under the
 state directory and swaps them in. Use the four `--*-v4/--*-v6 FILE` options for
 an offline/air-gapped update. Rules can then use `countries`/`not_countries`
 and `asns`/`not_asns`. See `docs/geo-rules.md` for disabled sample rules.
+
+The `[whois]` section controls registration lookups for strike sources. A
+background collector queries the registry over TCP port 43 (starting at the
+IANA referral service), caches the answer in SQLite and shows it in the IP
+history dialog. Lookups are best-effort and never block detection or
+enforcement:
+
+```toml
+[whois]
+enabled = true                 # only sources with a strike are looked up
+server = "whois.iana.org"      # referral starting point
+timeout_secs = 10
+refresh_days = 7               # re-query cached records after this long
+poll_secs = 30                 # how often the collector scans for new strikes
+```
 
 Webhook targets are created, edited and removed on the **Alerts** page and
 stored in SQLite. Each target has its own URL, event filter, minimum severity,
@@ -561,6 +590,9 @@ tests in `src/logs/`; `docs/logs.md` shows how to exercise the real journal.
   honeypot interaction, DET-27 logging, safety and recovery.
 * `docs/security-review.md` — 0.3.6 threat model, findings and accepted risks.
 * `docs/soak/0.3.6.md` — short-soak method and results.
+* `docs/iterations/0.3.22.md` — Rules Engine naming, WHOIS, escalation editor, icons and logo.
+* `docs/iterations/0.3.21.md` — severity tabs, evidence dialog and Logs source fix.
+* `docs/iterations/0.3.20.md` — themed sidebar icons for Detectors and Firewall.
 * `docs/iterations/0.3.19.md` — Active Drops refresh filtering fix.
 * `docs/iterations/0.3.18.md` — Active/Permanent Drops and external/internal service split.
 * `docs/iterations/0.3.17.md` — tabbed firewall, admin drops, service toggles and honeypot tab.
@@ -576,7 +608,10 @@ tests in `src/logs/`; `docs/logs.md` shows how to exercise the real journal.
 * `docs/iterations/0.3.7.md` — detector catalog, toggles and sidebar.
 * `docs/iterations/0.3.6.md` — release-candidate validation and 1.0 decision.
 * `docs/iterations/0.3.5.md` — distribution, first-run tests and `diagnose`.
-* `docs/coverage/0.3.19.md` — the current TEST-37 scorecard.
+* `docs/coverage/0.3.22.md` — the current TEST-37 scorecard.
+* `docs/coverage/0.3.21.md` — the severity-tabs scorecard.
+* `docs/coverage/0.3.20.md` — the sidebar-icon scorecard.
+* `docs/coverage/0.3.19.md` — the refresh-fix scorecard.
 * `docs/coverage/0.3.18.md` — the tab-split scorecard.
 * `docs/coverage/0.3.17.md` — the tabbed-firewall scorecard.
 * `docs/coverage/0.3.16.md` — the service-firewall scorecard.

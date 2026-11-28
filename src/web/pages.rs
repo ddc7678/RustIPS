@@ -179,23 +179,50 @@ fn remaining(block: &Block, now: DateTime<Utc>) -> String {
     }
 }
 
-fn short_metadata(det: &Detection) -> String {
-    let mut text = serde_json::to_string(&det.metadata).unwrap_or_default();
-    if text.len() > 160 {
-        text.truncate(157);
-        text.push_str("...");
-    }
-    text
-}
-
 // ------------------------------------------------------------------- layout
+
+const LOGO: &str = include_str!("assets/logo.svg");
+const DASHBOARD_ICON: &str = include_str!("assets/dashboard_icon.svg");
+const DETECTIONS_ICON: &str = include_str!("assets/detections_icon.svg");
+const LOGS_ICON: &str = include_str!("assets/logs_icon.svg");
+const DETECTOR_ICON: &str = include_str!("assets/detector_icon.svg");
+const RULES_ICON: &str = include_str!("assets/rules_icon.svg");
+const FIREWALL_ICON: &str = include_str!("assets/firewall_icon.svg");
+const HISTORY_ICON: &str = include_str!("assets/history_icon.svg");
+const STRIKES_ICON: &str = include_str!("assets/strikes_icon.svg");
+const ALLOWLIST_ICON: &str = include_str!("assets/allowlist_icon.svg");
+const ALERTS_ICON: &str = include_str!("assets/alerts_icon.svg");
+const SETTINGS_ICON: &str = include_str!("assets/settings_icon.svg");
+const AUDIT_ICON: &str = include_str!("assets/audit_icon.svg");
+
+fn nav_icon(href: &str) -> Option<&'static str> {
+    match href {
+        "/" => Some(DASHBOARD_ICON),
+        "/detections" => Some(DETECTIONS_ICON),
+        "/logs" => Some(LOGS_ICON),
+        "/detectors" => Some(DETECTOR_ICON),
+        "/rules" => Some(RULES_ICON),
+        "/firewall" => Some(FIREWALL_ICON),
+        "/history" => Some(HISTORY_ICON),
+        "/strikes" => Some(STRIKES_ICON),
+        "/allowlist" => Some(ALLOWLIST_ICON),
+        "/alerts" => Some(ALERTS_ICON),
+        "/settings" => Some(SETTINGS_ICON),
+        "/audit" => Some(AUDIT_ICON),
+        _ => None,
+    }
+}
 
 fn nav_item(active: &str, href: &str, label: &str) -> String {
     let class = if active == href { "active" } else { "" };
+    let icon = nav_icon(href)
+        .map(|svg| format!(r#"<span class="nav-icon">{svg}</span>"#))
+        .unwrap_or_default();
     format!(
-        r#"<a href="{href}" class="{class}">{label}</a>"#,
+        r#"<a href="{href}" class="{class}">{icon}<span class="nav-label">{label}</span></a>"#,
         href = esc(href),
         class = class,
+        icon = icon,
         label = label
     )
 }
@@ -254,7 +281,7 @@ fn shell(page: &Page<'_>, active: &str, title: &str, body: &str) -> String {
         nav_group(
             active,
             "Detection",
-            &[("/detectors", "Detectors"), ("/rules", "Disposition rules")],
+            &[("/detectors", "Detectors"), ("/rules", "Rules Engine")],
         ),
         nav_group(
             active,
@@ -293,7 +320,7 @@ fn shell(page: &Page<'_>, active: &str, title: &str, body: &str) -> String {
 <body data-live="1">
 <div class="layout">
 <aside class="sidebar">
-<a class="brand" href="/">RustIPS</a>
+<a class="brand" href="/"><span class="brand-logo">{logo}</span><span>RustIPS</span></a>
 <nav class="side-nav">
 {nav}
 </nav>
@@ -328,12 +355,20 @@ fn shell(page: &Page<'_>, active: &str, title: &str, body: &str) -> String {
 </div>
 <div id="system-dialog-body" class="ip-dialog-body"><p class="hint">Loading…</p></div>
 </dialog>
+<dialog id="evidence-dialog" class="ip-dialog evidence-dialog" aria-labelledby="evidence-dialog-title">
+<div class="ip-dialog-head">
+<h2 id="evidence-dialog-title">Evidence</h2>
+<button type="button" class="small ghost" data-evidence-close>Close</button>
+</div>
+<div id="evidence-dialog-body" class="ip-dialog-body"><p class="hint">Loading…</p></div>
+</dialog>
 </body>
 </html>
 "#,
         title = esc(title),
         version = esc(page.version),
         nav = nav,
+        logo = LOGO,
         who = who,
         csrf = csrf_input(page),
         banners = banners,
@@ -703,7 +738,7 @@ kernel packets: <span class="mono" data-field="kernel-packets">{kernel}</span></
         r#"<section class="panel"><h2>Health</h2>
 <ul class="plain">
 <li>Capture: kernel delivered <span class="mono">{kernel}</span> packets, dropped <span class="mono">{drops}</span>. A non-zero drop count means <span class="mono">capture.rcvbuf_bytes</span> should be raised.</li>
-<li>GeoIP/ASN: managed under Rules. Country and ASN data are disposition-only and never used for detection.</li>
+<li>GeoIP/ASN: managed under Rules Engine. Country and ASN data are used only by the Rules Engine, never for detection.</li>
 <li>Enforcement: {enforcement}.</li>
 </ul></section>"#,
         kernel = esc(&dash.kernel_packets.to_string()),
@@ -735,6 +770,9 @@ pub struct IpHistory<'a> {
     pub block_total: i64,
     pub log_events: &'a [(LogEvent, Option<String>)],
     pub log_total: i64,
+    /// Cached WHOIS registration record, collected once the source strikes.
+    pub whois: Option<&'a crate::db::WhoisEntry>,
+    pub whois_enabled: bool,
     pub now: DateTime<Utc>,
 }
 
@@ -799,10 +837,18 @@ pub fn ip_history(page: &Page<'_>, history: &IpHistory<'_>) -> String {
             (Some(dst), None) => dst.to_string(),
             (None, _) => "—".into(),
         };
+        let evidence = det
+            .id
+            .map(|id| {
+                format!(
+                    r#"<button type="button" class="small ghost" data-evidence-detection="{id}">Evidence</button>"#
+                )
+            })
+            .unwrap_or_else(|| "—".into());
         let _ = write!(
             detection_rows,
             r#"<tr><td class="mono">{ts}</td><td><span class="tag">{id}</span> {title}</td>
-<td class="mono">{dst}</td><td>{proto}</td><td>{count} / {window}s</td></tr>"#,
+<td class="mono">{dst}</td><td>{proto}</td><td>{count} / {window}s</td><td>{evidence}</td></tr>"#,
             ts = esc(&time(det.first_seen)),
             id = det.detector,
             title = esc(det.detector.title()),
@@ -810,11 +856,12 @@ pub fn ip_history(page: &Page<'_>, history: &IpHistory<'_>) -> String {
             proto = det.proto.as_str(),
             count = det.count,
             window = det.window_secs,
+            evidence = evidence,
         );
     }
     if detection_rows.is_empty() {
         detection_rows.push_str(
-            r#"<tr><td colspan="5" class="hint">No stored detections for this address.</td></tr>"#,
+            r#"<tr><td colspan="6" class="hint">No stored detections for this address.</td></tr>"#,
         );
     }
 
@@ -862,6 +909,53 @@ pub fn ip_history(page: &Page<'_>, history: &IpHistory<'_>) -> String {
         None => r#"<p class="hint">No strike history for this address.</p>"#.to_string(),
     };
 
+    let whois_section = match history.whois {
+        Some(entry) if entry.ok => {
+            let mut rows = String::new();
+            let mut field = |label: &str, value: &Option<String>| {
+                if let Some(value) = value {
+                    let _ = write!(
+                        rows,
+                        r#"<tr><th>{label}</th><td class="mono">{}</td></tr>"#,
+                        esc(value)
+                    );
+                }
+            };
+            field("Network name", &entry.summary.netname);
+            field("Organisation", &entry.summary.org);
+            field("Country", &entry.summary.country);
+            field("Address range", &entry.summary.range);
+            field("Abuse contact", &entry.summary.abuse_email);
+            if rows.is_empty() {
+                rows.push_str(
+                    r#"<tr><td class="hint">The registry answer had no recognised summary fields; see the raw output below.</td></tr>"#,
+                );
+            }
+            format!(
+                r#"<p class="hint">Registry: <span class="mono">{server}</span> · fetched {fetched} (UTC). Refreshed automatically every few days.</p>
+<table><tbody>{rows}</tbody></table>
+<details><summary class="small">Raw WHOIS output</summary>
+<pre class="evidence-json">{raw}</pre></details>"#,
+                server = esc(&entry.server),
+                fetched = esc(&time(entry.fetched_at)),
+                rows = rows,
+                raw = esc(&entry.raw),
+            )
+        }
+        Some(entry) => format!(
+            r#"<p class="hint">Last WHOIS lookup failed: {}. The collector retries automatically.</p>"#,
+            esc(&entry.last_error)
+        ),
+        None if !history.whois_enabled => {
+            r#"<p class="hint">WHOIS collection is disabled in the configuration ([whois]).</p>"#
+                .to_string()
+        }
+        None if history.strike.is_some() => {
+            r#"<p class="hint">WHOIS lookup pending; the collector picks up new strike sources within a minute.</p>"#.to_string()
+        }
+        None => r#"<p class="hint">WHOIS registration data is collected automatically once this source earns a strike.</p>"#.to_string(),
+    };
+
     let mut log_rows = String::new();
     for (event, detector) in history.log_events {
         let identity = event
@@ -874,21 +968,30 @@ pub fn ip_history(page: &Page<'_>, history: &IpHistory<'_>) -> String {
             .as_deref()
             .map(|id| format!(r#"<span class="tag">{}</span>"#, esc(id)))
             .unwrap_or_else(|| "—".into());
+        let evidence = event
+            .id
+            .map(|id| {
+                format!(
+                    r#"<button type="button" class="small ghost" data-evidence-log="{id}">Evidence</button>"#
+                )
+            })
+            .unwrap_or_else(|| "—".into());
         let _ = write!(
             log_rows,
             r#"<tr><td class="mono">{ts}</td><td><span class="mono">{template}</span></td>
-<td>{identity}</td><td>{user}</td><td>{message}</td><td>{detection}</td></tr>"#,
+<td>{identity}</td><td>{user}</td><td>{message}</td><td>{detection}</td><td>{evidence}</td></tr>"#,
             ts = esc(&time(event.ts)),
             template = esc(&event.template),
             identity = esc(identity),
             user = esc(event.user.as_deref().unwrap_or("—")),
             message = esc(&message),
             detection = detection,
+            evidence = evidence,
         );
     }
     if log_rows.is_empty() {
         log_rows.push_str(
-            r#"<tr><td colspan="6" class="hint">No stored log events for this address.</td></tr>"#,
+            r#"<tr><td colspan="7" class="hint">No stored log events for this address.</td></tr>"#,
         );
     }
 
@@ -897,6 +1000,9 @@ pub fn ip_history(page: &Page<'_>, history: &IpHistory<'_>) -> String {
         r#"<div class="ip-history">
 <h2 class="mono">{ip} {header_badge}</h2>
 {status}
+<section class="ip-section">
+<h3 class="ip-section-head"><span>Overview</span></h3>
+<div class="ip-section-body">
 <div class="ip-summary">
 <div><span class="stat-label">Country (ISO)</span><div>{country}</div></div>
 <div><span class="stat-label">ASN</span><div>{asn}</div></div>
@@ -906,17 +1012,41 @@ pub fn ip_history(page: &Page<'_>, history: &IpHistory<'_>) -> String {
 <div><span class="stat-label">Strikes</span><div>{strikes}</div></div>
 </div>
 {block_action}
-<h3>Detections <span class="hint">latest {detection_shown} of {detections_total}</span></h3>
-<div class="scroll"><table><thead><tr><th>Time (UTC)</th><th>Detector</th><th>Destination</th><th>Proto</th><th>Count</th></tr></thead>
+</div>
+</section>
+<section class="ip-section">
+<h3 class="ip-section-head"><span>Detection history</span> <span class="hint">latest {detection_shown} of {detections_total}</span></h3>
+<div class="ip-section-body">
+<div class="scroll"><table><thead><tr><th>Time (UTC)</th><th>Detector</th><th>Destination</th><th>Proto</th><th>Count</th><th>Evidence</th></tr></thead>
 <tbody>{detection_rows}</tbody></table></div>
-<h3>Blocks <span class="hint">latest {block_shown} of {blocks_total}</span></h3>
+</div>
+</section>
+<section class="ip-section">
+<h3 class="ip-section-head"><span>Block history</span> <span class="hint">latest {block_shown} of {blocks_total}</span></h3>
+<div class="ip-section-body">
 <div class="scroll"><table><thead><tr><th>Started (UTC)</th><th>Expiry (UTC)</th><th>Reason</th><th>Detector</th><th>Strike</th><th>State</th><th>Rule</th></tr></thead>
 <tbody>{block_rows}</tbody></table></div>
-<h3>Strikes</h3>
+</div>
+</section>
+<section class="ip-section">
+<h3 class="ip-section-head"><span>Strike record</span></h3>
+<div class="ip-section-body">
 {strike_section}
-<h3>Log events <span class="hint">latest {log_shown} of {logs_total}</span></h3>
-<div class="scroll"><table><thead><tr><th>Time (UTC)</th><th>Template</th><th>Unit / identifier</th><th>User</th><th>Message</th><th>Detection</th></tr></thead>
+</div>
+</section>
+<section class="ip-section">
+<h3 class="ip-section-head"><span>WHOIS registration</span></h3>
+<div class="ip-section-body">
+{whois_section}
+</div>
+</section>
+<section class="ip-section">
+<h3 class="ip-section-head"><span>Related log events</span> <span class="hint">latest {log_shown} of {logs_total}</span></h3>
+<div class="ip-section-body">
+<div class="scroll"><table><thead><tr><th>Time (UTC)</th><th>Template</th><th>Unit / identifier</th><th>User</th><th>Message</th><th>Detection</th><th>Evidence</th></tr></thead>
 <tbody>{log_rows}</tbody></table></div>
+</div>
+</section>
 </div>"#,
         ip = esc(&ip_text),
         status = status,
@@ -933,6 +1063,7 @@ pub fn ip_history(page: &Page<'_>, history: &IpHistory<'_>) -> String {
         detection_rows = detection_rows,
         block_rows = block_rows,
         strike_section = strike_section,
+        whois_section = whois_section,
         log_rows = log_rows,
     )
 }
@@ -970,6 +1101,14 @@ pub fn detection_rows(page: &Page<'_>, rows: &[Detection], geo: &GeoData) -> Str
         } else {
             r#"<span class="hint">alert only</span>"#.to_string()
         };
+        let evidence = det
+            .id
+            .map(|id| {
+                format!(
+                    r#"<button type="button" class="small ghost" data-evidence-detection="{id}">Evidence</button>"#
+                )
+            })
+            .unwrap_or_else(|| "—".into());
         let _ = write!(
             out,
             r#"<tr>
@@ -979,7 +1118,7 @@ pub fn detection_rows(page: &Page<'_>, rows: &[Detection], geo: &GeoData) -> Str
 <td class="mono">{dst}</td>
 <td>{proto}</td>
 <td>{count} / {window}s</td>
-<td><details><summary class="small">evidence</summary><code>{meta}</code></details></td>
+<td>{evidence}</td>
 <td>{action}</td>
 </tr>"#,
             ts = esc(&time(det.first_seen)),
@@ -990,13 +1129,22 @@ pub fn detection_rows(page: &Page<'_>, rows: &[Detection], geo: &GeoData) -> Str
             proto = det.proto.as_str(),
             count = det.count,
             window = det.window_secs,
-            meta = esc(&short_metadata(det)),
+            evidence = evidence,
             action = action,
         );
     }
     out
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DetectionCounts {
+    pub all: i64,
+    pub critical: i64,
+    pub warning: i64,
+    pub info: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn detections(
     page: &Page<'_>,
     rows: &[Detection],
@@ -1004,6 +1152,8 @@ pub fn detections(
     pages: u32,
     total: i64,
     detector: &str,
+    severity: &str,
+    counts: &DetectionCounts,
     geo: &GeoData,
 ) -> String {
     let mut options = String::from(r#"<option value="">All detectors</option>"#);
@@ -1022,20 +1172,40 @@ pub fn detections(
         );
     }
 
+    let severity_link = |value: &str, label: &str, count: i64| {
+        format!(
+            r#"<a class="tab{active}" href="/detections?detector={detector}&severity={value}">{label}<span class="tab-count">{count}</span></a>"#,
+            active = if severity == value { " active" } else { "" },
+            detector = esc(detector),
+            value = value,
+            label = label,
+            count = count,
+        )
+    };
+    let severity_tabs = format!(
+        r#"<nav class="tabs" aria-label="Detection threat level">{}{}{}{}</nav>"#,
+        severity_link("", "All", counts.all),
+        severity_link("critical", "Critical", counts.critical),
+        severity_link("warning", "Warning", counts.warning),
+        severity_link("info", "Info", counts.info),
+    );
+
     let mut pager = String::new();
     if page_no > 1 {
         let _ = write!(
             pager,
-            r#"<a class="button small" href="/detections?detector={d}&page={p}">Previous</a>"#,
+            r#"<a class="button small" href="/detections?detector={d}&severity={s}&page={p}">Previous</a>"#,
             d = esc(detector),
+            s = esc(severity),
             p = page_no - 1
         );
     }
     if page_no < pages {
         let _ = write!(
             pager,
-            r#"<a class="button small" href="/detections?detector={d}&page={p}">Next</a>"#,
+            r#"<a class="button small" href="/detections?detector={d}&severity={s}&page={p}">Next</a>"#,
             d = esc(detector),
+            s = esc(severity),
             p = page_no + 1
         );
     }
@@ -1043,7 +1213,9 @@ pub fn detections(
     let body = format!(
         r#"<section class="panel">
 <h1>Detections</h1>
+{severity_tabs}
 <form method="get" action="/detections" class="filters">
+<input type="hidden" name="severity" value="{severity}">
 <label for="detector">Detector</label>
 <select id="detector" name="detector">{options}</select>
 <button class="small">Apply</button>
@@ -1054,8 +1226,10 @@ pub fn detections(
 <tbody id="live-table">{rows}</tbody>
 </table></div>
 <div class="pager">{pager}</div>
-<p class="hint">This table refreshes every 2 seconds.</p>
+<p class="hint">This table refreshes every 2 seconds. Threat level comes from the winning Rules Engine rule.</p>
 </section>"#,
+        severity_tabs = severity_tabs,
+        severity = esc(severity),
         options = options,
         total = total,
         page_no = page_no,
@@ -1156,7 +1330,7 @@ pub fn logs(
             identity = esc(identity),
             priority = priority,
             user = esc(user),
-            source = esc(&source),
+            source = source,
             http = esc(&http),
             message = esc(&message),
             detection = detection,
@@ -1258,6 +1432,136 @@ pub fn logs(
         pager = pager,
     );
     shell(page, "/logs", "Logs", &body)
+}
+
+pub fn evidence(
+    page: &Page<'_>,
+    detection: Option<&Detection>,
+    severity: Option<&str>,
+    log: Option<&(LogEvent, Option<String>)>,
+) -> String {
+    let mut out = String::from(r#"<div class="evidence">"#);
+    if let Some(det) = detection {
+        let dst = match (det.dst, det.dst_port) {
+            (Some(dst), Some(port)) => format!("{dst}:{port}"),
+            (Some(dst), None) => dst.to_string(),
+            (None, _) => "—".into(),
+        };
+        let meta = serde_json::to_string_pretty(&det.metadata)
+            .unwrap_or_else(|_| det.metadata.to_string());
+        let _ = write!(
+            out,
+            r#"<h3>Detection</h3>
+<div class="scroll"><table>
+<tbody>
+<tr><th>ID</th><td class="mono">{id}</td></tr>
+<tr><th>Detector</th><td><span class="tag">{detector}</span> {title}</td></tr>
+<tr><th>Threat level</th><td>{severity}</td></tr>
+<tr><th>Source</th><td class="mono">{src}</td></tr>
+<tr><th>Destination</th><td class="mono">{dst}</td></tr>
+<tr><th>Protocol</th><td>{proto}</td></tr>
+<tr><th>Count / window</th><td>{count} / {window}s</td></tr>
+<tr><th>First seen (UTC)</th><td class="mono">{first}</td></tr>
+<tr><th>Last seen (UTC)</th><td class="mono">{last}</td></tr>
+<tr><th>Evidence log ID</th><td class="mono">{log_id}</td></tr>
+</tbody></table></div>
+<h3>Stored metadata</h3>
+<pre class="evidence-json">{meta}</pre>"#,
+            id = det
+                .id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "—".into()),
+            detector = det.detector,
+            title = esc(det.detector.title()),
+            severity = esc(severity.unwrap_or("unknown")),
+            src = esc(&det.src.to_string()),
+            dst = esc(&dst),
+            proto = det.proto.as_str(),
+            count = det.count,
+            window = det.window_secs,
+            first = esc(&time(det.first_seen)),
+            last = esc(&time(det.last_seen)),
+            log_id = det
+                .evidence_log_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "—".into()),
+            meta = esc(&meta),
+        );
+    }
+    if let Some((event, detector)) = log {
+        let message = if event.message.is_empty() {
+            "—".to_string()
+        } else {
+            event.message.clone()
+        };
+        let log_heading = if detection.is_some() {
+            "Linked log event"
+        } else {
+            "Log event"
+        };
+        let _ = write!(
+            out,
+            r#"<h3>{log_heading}</h3>
+<div class="scroll"><table>
+<tbody>
+<tr><th>ID</th><td class="mono">{id}</td></tr>
+<tr><th>Time (UTC)</th><td class="mono">{ts}</td></tr>
+<tr><th>Origin</th><td>{origin}</td></tr>
+<tr><th>Parser</th><td>{parser}</td></tr>
+<tr><th>Template</th><td class="mono">{template}</td></tr>
+<tr><th>Unit / identifier</th><td>{identity}</td></tr>
+<tr><th>User</th><td>{user}</td></tr>
+<tr><th>Service</th><td>{service}</td></tr>
+<tr><th>Source IP</th><td class="mono">{src_ip}</td></tr>
+<tr><th>Action / outcome</th><td>{action} / {outcome}</td></tr>
+<tr><th>HTTP</th><td class="mono">{http}</td></tr>
+<tr><th>Detector</th><td>{detector}</td></tr>
+</tbody></table></div>
+<h3>Message</h3>
+<pre class="evidence-message">{message}</pre>"#,
+            id = event
+                .id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "—".into()),
+            ts = esc(&time(event.ts)),
+            origin = event.origin.as_str(),
+            parser = esc(&event.parser),
+            template = esc(&event.template),
+            identity = esc(event
+                .unit
+                .as_deref()
+                .or(event.identifier.as_deref())
+                .unwrap_or("—")),
+            user = esc(event.user.as_deref().unwrap_or("—")),
+            service = esc(event.service.as_deref().unwrap_or("—")),
+            src_ip = esc(&event
+                .src_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "—".into())),
+            action = esc(event.action.as_deref().unwrap_or("—")),
+            outcome = esc(event.outcome.as_deref().unwrap_or("—")),
+            http = esc(&match (&event.method, &event.path, event.status) {
+                (Some(method), Some(path), Some(status)) => format!("{method} {path} {status}"),
+                (None, Some(path), Some(status)) => format!("{path} {status}"),
+                (Some(method), Some(path), None) => format!("{method} {path}"),
+                (None, None, Some(status)) => status.to_string(),
+                _ => "—".into(),
+            }),
+            detector = detector
+                .as_deref()
+                .map(|detector| format!(r#"<span class="tag">{}</span>"#, esc(detector)))
+                .unwrap_or_else(|| "—".into()),
+            message = esc(&message),
+        );
+    }
+    if detection.is_none() && log.is_none() {
+        out.push_str(r#"<p class="hint">Evidence is no longer stored.</p>"#);
+    } else if detection.is_some() && log.is_none() {
+        out.push_str(r#"<p class="hint">This detection has no linked log event; the metadata above is the stored evidence.</p>"#);
+    }
+    out.push_str("</div>");
+    let _ = page;
+    out
 }
 
 // --------------------------------------------------------------------- rules
@@ -1392,7 +1696,7 @@ pub fn rules(
         r#"<p class="hint">{country}<br>{asn}<br>last check: {check}; last success: {success}; next check: {next}{failure}</p>
 <form method="post" action="/rules/geo/check" class="inline">
 {csrf}<button class="small">Check now</button></form>
-<p class="hint">Country/ASN conditions are disposition-only and match only after a real detection.
+<p class="hint">Country/ASN conditions are used only by the Rules Engine and match only after a real detection.
 The update runs in the background; refresh this page in a few seconds.</p>"#,
         country = esc(&geo_line("country", &geo.country)),
         asn = esc(&geo_line("asn", &geo.asn)),
@@ -1429,17 +1733,18 @@ and only apply after a real detection. Review and enable them one at a time.</p>
 
     let page_body = format!(
         r#"<section class="panel">
-<h1>Disposition rules</h1>
+<h1>Rules Engine</h1>
 {flash}{failure}
-<p class="hint">Every enabled rule is evaluated; matching actions combine by severity
-(allow, then the longest block, then alert, then tag). Ties break on severity,
-priority and the lowest rule ID. {count} rule(s) stored.</p>
+<p class="hint">Every detector submits its detections here. Every enabled rule is evaluated
+against the detection, the source's strike history and GeoIP/ASN data; matching actions combine
+(allow, then the longest block, then alert, then tag) and the winning rule applies its threat
+level and action. Ties break on threat level, priority and the lowest rule ID. {count} rule(s) stored.</p>
 <p><a class="button primary" href="/rules/new">New rule</a>
 <a class="button small" href="/rules/check">Dry-run against recent detections</a>
 <a class="button small ghost" href="/rules/export">Export JSON</a>
 <a class="button small ghost" href="/rules/history">All revisions</a></p>
 <div class="scroll"><table class="rules-table">
-<thead><tr><th>ID</th><th>Name</th><th>Priority</th><th>Severity</th><th>State</th><th>Action</th><th>Match</th><th>Last change (UTC)</th><th></th></tr></thead>
+<thead><tr><th>ID</th><th>Name</th><th>Priority</th><th>Threat level</th><th>State</th><th>Action</th><th>Match</th><th>Last change (UTC)</th><th>Actions</th></tr></thead>
 <tbody>{body}</tbody></table></div>
 </section>
 <section class="panel">
@@ -1475,7 +1780,7 @@ validated before it replaces the stored rules.</p>
         geo_body = geo_body,
         sample_body = sample_body,
     );
-    shell(page, "/rules", "Rules", &page_body)
+    shell(page, "/rules", "Rules Engine", &page_body)
 }
 
 pub fn rule_form(page: &Page<'_>, form: &RuleForm, error: Option<&str>) -> String {
@@ -1501,7 +1806,7 @@ pub fn rule_form(page: &Page<'_>, form: &RuleForm, error: Option<&str>) -> Strin
 <div class="row-form">
 <label>Name <input name="name" value="{name}" maxlength="120" required></label>
 <label>Priority <input name="priority" value="{priority}" class="short" required></label>
-<label>Severity <select name="severity">
+<label>Threat level <select name="severity">
 <option value="info"{sel_info}>info</option>
 <option value="warning"{sel_warning}>warning</option>
 <option value="critical"{sel_critical}>critical</option>
@@ -1667,6 +1972,7 @@ pub fn rule_check(
 <td>{count}</td>
 <td class="mono">{matched}</td>
 <td>{winner}</td>
+<td>{threat_level}</td>
 <td>{action}</td>
 <td>{dry}</td>
 </tr>"#,
@@ -1679,13 +1985,14 @@ pub fn rule_check(
                 .rule_id
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "—".into()),
+            threat_level = esc(decision.threat_level.as_str()),
             action = esc(&action_field_label(&decision.action)),
             dry = if decision.dry_run { "yes" } else { "no" },
         );
     }
     if rows.is_empty() {
         body.push_str(
-            r#"<tr><td colspan="8" class="hint">No recent detections to evaluate.</td></tr>"#,
+            r#"<tr><td colspan="9" class="hint">No recent detections to evaluate.</td></tr>"#,
         );
     }
     let body = format!(
@@ -1696,7 +2003,7 @@ pub fn rule_check(
 current strike/block history. Nothing is written or enforced.</p>
 <p><a class="button small ghost" href="/rules">Back to rules</a></p>
 <div class="scroll"><table>
-<thead><tr><th>Time (UTC)</th><th>Detector</th><th>Source</th><th>Count</th><th>Matched rules</th><th>Winner</th><th>Action</th><th>Dry run</th></tr></thead>
+<thead><tr><th>Time (UTC)</th><th>Detector</th><th>Source</th><th>Count</th><th>Matched rules</th><th>Winner</th><th>Threat level</th><th>Action</th><th>Dry run</th></tr></thead>
 <tbody>{body}</tbody></table></div>
 </section>"#,
         failure = failure,
@@ -1744,7 +2051,7 @@ and retries with backoff. The URL may contain a secret token.</p>
 <label class="check"><input type="checkbox" name="enabled" value="yes"{enabled}>Enabled</label>
 </div>
 <div class="row-form">
-<label>Minimum severity <select name="min_severity">
+<label>Minimum threat level <select name="min_severity">
 <option value="info"{sel_info}>info</option>
 <option value="warning"{sel_warning}>warning</option>
 <option value="critical"{sel_critical}>critical</option>
@@ -2046,12 +2353,12 @@ take effect after a RustIPS restart.</div>"#,
         for line in detector_config_lines(detector, cfg) {
             let _ = write!(details, "<li>{}</li>", esc(&line));
         }
-        let disposition = if detector == Detector::Honeypot {
-            "blocked by the shipped honeypot rule after 3 contacts; tune it on Disposition rules"
+        let default_action = if detector == Detector::Honeypot {
+            "blocked by the shipped honeypot rule after 3 contacts; tune it on the Rules Engine page"
         } else if detector.is_alert_only() {
             "alert only by default; never auto-blocks"
         } else {
-            "strike ladder by default; policy is controlled on Disposition rules"
+            "strike ladder by default; policy is controlled on the Rules Engine page"
         };
         let keys = params::keys_for(detector.as_str());
         let tuning = if keys.is_empty() {
@@ -2067,7 +2374,7 @@ take effect after a RustIPS restart.</div>"#,
 <td>{state}</td>
 <td>{description}
 <details><summary class="small">details and parameters</summary>
-<ul class="plain">{details}<li>Disposition: {disposition}</li></ul>
+<ul class="plain">{details}<li>Default action: {default_action}</li></ul>
 {tuning}
 </details></td>
 </tr>"#,
@@ -2077,7 +2384,7 @@ take effect after a RustIPS restart.</div>"#,
             state = state,
             description = esc(detector.description()),
             details = details,
-            disposition = esc(disposition),
+            default_action = esc(default_action),
             tuning = tuning,
         );
     }
@@ -2098,7 +2405,7 @@ edited below. Saving stores an override in SQLite; resetting removes it and rest
 configured value. Parameter changes need a daemon restart (detector enable/disable does not).</p>
 <p class="hint"><strong>Modularity:</strong> detection logic is compiled Rust and is not
 scriptable from the UI. Administrators can enable/disable detectors, tune thresholds and lists, and
-build data-driven disposition rules on the Disposition rules page. Custom signature or pattern-based
+build data-driven rules on the Rules Engine page. Custom signature or pattern-based
 detection is future work.</p>
 <div class="filters">
 <form method="post" action="/detectors/params" class="inline">
@@ -2194,21 +2501,11 @@ fn firewall_tabs(
 ) -> String {
     format!(
         r#"<nav class="tabs" aria-label="Firewall sections">{}{}{}{}{}{}</nav>"#,
-        firewall_tab_link(active, "active", "Active Drops", block_count),
-        firewall_tab_link(active, "permanent", "Permanent Drops", permanent_count),
-        firewall_tab_link(active, "admin", "Admin Drops", admin_count),
-        firewall_tab_link(
-            active,
-            "external",
-            "External System Services",
-            external_count
-        ),
-        firewall_tab_link(
-            active,
-            "internal",
-            "Internal System Services",
-            internal_count
-        ),
+        firewall_tab_link(active, "active", "Temp blocks", block_count),
+        firewall_tab_link(active, "permanent", "Perm blocks", permanent_count),
+        firewall_tab_link(active, "admin", "Admin drops", admin_count),
+        firewall_tab_link(active, "external", "Public services", external_count),
+        firewall_tab_link(active, "internal", "Local services", internal_count),
         firewall_tab_link(active, "honeypot", "Honeypot", honeypot_count),
     )
 }
@@ -2216,9 +2513,9 @@ fn firewall_tabs(
 fn active_drops_tab(page: &Page<'_>, rows: &[Block], geo: &GeoData, permanent: bool) -> String {
     let body = if rows.is_empty() {
         let hint = if permanent {
-            "No permanent RustIPS-generated drops are active."
+            "No permanent RustIPS-generated blocks are active."
         } else {
-            "No temporary RustIPS-generated drops are active."
+            "No temporary RustIPS-generated blocks are active."
         };
         format!(r#"<tr><td colspan="7" class="hint">{hint}</td></tr>"#)
     } else {
@@ -2231,20 +2528,20 @@ fn active_drops_tab(page: &Page<'_>, rows: &[Block], geo: &GeoData, permanent: b
         )
     };
     let title = if permanent {
-        "Permanent RustIPS drops"
+        "Permanent blocks"
     } else {
-        "Temporary RustIPS drops"
+        "Temporary blocks"
     };
     let hint = if permanent {
-        "Permanent blocks do not expire until an administrator unblocks them. They are owned by the daemon."
+        "Sources the Rules Engine blocked permanently. They do not expire until an administrator unblocks them. They are owned by the daemon."
     } else {
-        "Temporary blocks created by the detection ladder or a manual block. Expiry is owned by the daemon, not by a kernel timeout."
+        "Sources blocked temporarily by the Rules Engine ladder or a manual block. Expiry is owned by the daemon, not by a kernel timeout."
     };
     let manual = if permanent {
-        r#"<p class="hint">To create a permanent drop, use the manual form on Active Drops with 0 minutes.</p>"#.to_string()
+        r#"<p class="hint">To create a permanent block, use the manual form on the Temp blocks tab with 0 minutes.</p>"#.to_string()
     } else {
         format!(
-            r#"<h3>Manual drop</h3>
+            r#"<h3>Manual block</h3>
 <form method="post" action="/blocks/add" class="row-form">
 {csrf}
 <label>Source <input name="src" placeholder="203.0.113.7" required class="mono"></label>
@@ -2493,13 +2790,13 @@ fn services_tab(
     };
     let (title, hint, extra) = if internal {
         (
-            "Internal system services",
+            "Local services (loopback only)",
             "Services bound only to loopback. They are marked internal, default to allow, and are protected by the loopback rule, so they cannot be dropped from this page.",
             "Yellow rows are newly discovered and default to allow.",
         )
     } else {
         (
-            "External system services",
+            "Public services (reachable from the network)",
             "Services reachable beyond loopback. They default to allow; the toggle writes an explicit drop rule before established connections and the generated allow rules.",
             "Yellow rows are newly discovered and default to allow.",
         )
@@ -2602,7 +2899,7 @@ fn firewall_settings_card(page: &Page<'_>, settings: &Firewall) -> String {
         r#"<section class="panel firewall-settings">
 <h2>Firewall settings</h2>
 <p class="hint">These settings apply to the whole service firewall and take effect within a second.
-They are stored separately from the Active Drops, Admin Drops, System Services and Honeypot tabs.</p>
+They are stored separately from the Temp blocks, Perm blocks, Admin drops, Public/Local services and Honeypot tabs.</p>
 <form method="post" action="/firewall/settings" class="params">
 {csrf}
 <div class="param-grid">
@@ -2772,7 +3069,7 @@ pub fn firewall(page: &Page<'_>, data: &FirewallView<'_>) -> String {
     };
     let new_hint = if new_services > 0 && active_tab != "external" && active_tab != "internal" {
         format!(
-            r#"<div class="banner warn"><strong>{new_services} new service(s)</strong> were discovered and default to allow. Review them on the External or Internal System Services tabs.</div>"#
+            r#"<div class="banner warn"><strong>{new_services} new service(s)</strong> were discovered and default to allow. Review them on the Public services or Local services tabs.</div>"#
         )
     } else {
         String::new()
@@ -2781,6 +3078,10 @@ pub fn firewall(page: &Page<'_>, data: &FirewallView<'_>) -> String {
     let body = format!(
         r#"<section class="panel">
 <h1>Firewall</h1>
+<p class="hint">Filters <strong>inbound traffic to this host</strong>. Blocked sources are always
+dropped first. With the service firewall enabled, admin drop rules run next, then allows for
+established connections, listening services and honeypot ports; every other inbound packet is
+logged to DET-27 and dropped (or rejected).</p>
 {flash}
 {status_banner}
 {mode_banner}
@@ -2972,7 +3273,7 @@ least one webhook target below.</div>"#
 <h2>Webhook targets</h2>
 <p><a class="button primary" href="/alerts/target/new">Add target</a></p>
 <div class="scroll"><table>
-<thead><tr><th>Name</th><th>Enabled</th><th>URL</th><th>Events</th><th>Min severity</th><th>Timeout/retries/rate</th><th>Queue max</th><th>Updated (UTC)</th><th></th></tr></thead>
+<thead><tr><th>Name</th><th>Enabled</th><th>URL</th><th>Events</th><th>Min threat level</th><th>Timeout/retries/rate</th><th>Queue max</th><th>Updated (UTC)</th><th></th></tr></thead>
 <tbody>{target_rows}</tbody></table></div>
 <form method="post" action="/alerts/settings" class="row-form">
 {csrf}
@@ -3093,9 +3394,14 @@ pub fn history(page: &Page<'_>, rows: &[Block], geo: &GeoData) -> String {
 
 // ------------------------------------------------------------------- strikes
 
-pub fn strikes(page: &Page<'_>, rows: &[Strike], cfg: &Config, geo: &GeoData) -> String {
+pub fn strikes(
+    page: &Page<'_>,
+    rows: &[Strike],
+    cfg: &Config,
+    steps: &[BlockDuration],
+    geo: &GeoData,
+) -> String {
     let mut body = String::new();
-    let steps = &cfg.ladder.steps;
     for strike in rows {
         let next = if steps.is_empty() {
             "—".to_string()
@@ -3210,6 +3516,8 @@ pub fn settings(
     port_value: u16,
     alerts: &crate::db::AlertStats,
     alert_targets: usize,
+    ladder_steps: &[crate::ladder::LadderStep],
+    ladder_custom: bool,
     notice: Option<&str>,
 ) -> String {
     let flash = notice
@@ -3275,15 +3583,50 @@ pub fn settings(
         }
     }
 
-    let mut ladder = String::new();
-    for (i, step) in cfg.ladder.steps.iter().enumerate() {
+    // Escalation editor: one row per step (strike + duration value + unit).
+    // Indexed field names because the form parser keeps a single value per
+    // key. Remove drops a row in the browser; Add step appends a blank row
+    // from the template below; Save ladder submits the table.
+    let mut ladder_rows = String::new();
+    let mut ladder_row = |index: usize, strike: &str, value: &str, unit: &str| {
+        let option = |candidate: &str, label: &str| {
+            format!(
+                r#"<option value="{candidate}"{selected}>{label}</option>"#,
+                selected = if unit == candidate { " selected" } else { "" }
+            )
+        };
         let _ = write!(
-            ladder,
-            r#"<li>Strike {}: {}</li>"#,
-            i + 1,
-            esc(&duration_label(*step))
+            ladder_rows,
+            r#"<tr>
+<td><input name="strike_{index}" type="number" min="1" max="{max_strike}" value="{strike}" class="short" placeholder="1"></td>
+<td><input name="value_{index}" type="number" min="1" value="{value}" class="short" placeholder="1"></td>
+<td><select name="unit_{index}">{minutes}{hours}{days}{permanent}</select></td>
+<td><button type="button" class="small danger" data-ladder-remove>Remove</button></td>
+</tr>"#,
+            max_strike = crate::ladder::MAX_STRIKE,
+            strike = esc(strike),
+            value = esc(value),
+            minutes = option("minutes", "minutes"),
+            hours = option("hours", "hours"),
+            days = option("days", "days"),
+            permanent = option("permanent", "permanent"),
         );
+    };
+    for (index, step) in ladder_steps.iter().enumerate() {
+        let (value, unit) = crate::ladder::split_duration(step.duration);
+        let value_text = if unit == "permanent" {
+            String::new()
+        } else {
+            value.to_string()
+        };
+        ladder_row(index, &step.strike.to_string(), &value_text, unit);
     }
+    let ladder_row_count = ladder_steps.len();
+    let ladder_source = if ladder_custom {
+        r#"<span class="tag good">custom</span> saved in the database; the Rules Engine applies it within a second."#
+    } else {
+        r#"<span class="tag">configured</span> showing the configuration-file defaults; saving stores a custom ladder."#
+    };
 
     let body = format!(
         r##"<section class="panel">
@@ -3339,15 +3682,55 @@ There is exactly one authority level: every authenticated administrator is a ful
 <li>Tarpit ports: <span class="mono">{tarpit}</span></li>
 </ul>
 </div>
-<div><h3>Ladder</h3><ol class="plain">{ladder}</ol>
-<p class="hint">Strike decay: {decay} days. Unblock effect: {effect}.</p></div>
+<div>
+<ul class="plain">
+<li>Strike decay: {decay} days</li>
+<li>Unblock effect: {effect}</li>
+</ul>
+<p class="hint">The escalation ladder below is applied by the Rules Engine to every
+<span class="mono">escalate</span> action that has no per-rule ladder override.</p>
 </div>
+</div>
+<h3>Escalation ladder</h3>
+<p class="hint">{ladder_source}</p>
+<p class="hint">Each row means: <strong>from this strike number, block for the given time</strong>.
+Strikes between rows keep the previous duration; the last row repeats for every later strike.
+Choose <span class="mono">permanent</span> to block without expiry (the duration value is then ignored).
+<strong>Remove</strong> drops a row from the list and <strong>Add step</strong> appends a blank row;
+<strong>Save ladder</strong> applies the table.</p>
+<form method="post" action="/settings/ladder" id="ladder-form">
+{csrf}<input type="hidden" name="rows" id="ladder-row-count" value="{ladder_row_count}">
+<div class="scroll"><table class="ladder-table">
+<thead><tr><th>Strike</th><th>Duration</th><th>Unit</th><th></th></tr></thead>
+<tbody id="ladder-rows">{ladder_rows}</tbody></table></div>
+<div class="actions">
+<button type="button" class="small" data-ladder-add>Add step</button>
+<button class="primary small">Save ladder</button>
+</div>
+</form>
+<template id="ladder-row-template">
+<tr>
+<td><input name="strike___INDEX__" type="number" min="1" max="{max_strike}" value="" class="short" placeholder="1"></td>
+<td><input name="value___INDEX__" type="number" min="1" value="" class="short" placeholder="1"></td>
+<td><select name="unit___INDEX__">
+<option value="minutes">minutes</option>
+<option value="hours" selected>hours</option>
+<option value="days">days</option>
+<option value="permanent">permanent</option>
+</select></td>
+<td><button type="button" class="small danger" data-ladder-remove>Remove</button></td>
+</tr>
+</template>
+<form method="post" action="/settings/ladder/reset" class="inline"
+data-confirm="Discard the custom ladder and return to the configured defaults?">
+{csrf}<button class="small ghost">Reset to configured defaults</button></form>
 </section>
 
 <section class="panel"><h2>Service firewall</h2>
 <p class="hint">The optional default-deny firewall is disabled by default. The
-<a href="/firewall">Firewall</a> page is tabbed: <strong>Active Drops</strong> (RustIPS blocks),
-<strong>Admin Drops</strong> (source/destination/protocol/port rules), <strong>System Services</strong>
+<a href="/firewall">Firewall</a> page is tabbed: <strong>Temp blocks</strong> and <strong>Perm blocks</strong>
+(RustIPS blocks), <strong>Admin drops</strong> (source/destination/protocol/port rules),
+<strong>Public services</strong> and <strong>Local services</strong>
 (discovered services, default allow, per-service drop toggle) and <strong>Honeypot</strong>
 (enabled, contacts threshold and port add/edit/delete). Discovery, pinned ports, drop logging
 and drop-vs-reject live in the separate Firewall settings card. DET-27 records final drops.</p>
@@ -3435,7 +3818,10 @@ Delivery is asynchronous and uses the system <span class="mono">curl</span>.</p>
                 .collect::<Vec<_>>()
                 .join(", ")
         },
-        ladder = ladder,
+        ladder_rows = ladder_rows,
+        ladder_row_count = ladder_row_count,
+        max_strike = crate::ladder::MAX_STRIKE,
+        ladder_source = ladder_source,
         country_note = if country_loaded {
             r#"<p class="hint"><strong>GeoIP country index loaded.</strong></p>"#
         } else {
@@ -3559,9 +3945,14 @@ mod tests {
         };
         let geo = crate::geo::GeoData::default();
         let html = detection_rows(&page, std::slice::from_ref(&det), &geo);
-        assert!(!html.contains("<b>owned</b>"));
-        assert!(html.contains("&lt;b&gt;owned&lt;/b&gt;"));
+        assert!(html.contains("data-evidence-detection=\"1\""));
+        assert!(!html.contains("owned"));
         assert!(html.contains("DET-01"));
+
+        let evidence = evidence(&page, Some(&det), Some("warning"), None);
+        assert!(!evidence.contains("<b>owned</b>"));
+        assert!(evidence.contains("&lt;b&gt;owned&lt;/b&gt;"));
+        assert!(evidence.contains("warning"));
     }
 
     #[test]
@@ -3590,6 +3981,8 @@ mod tests {
                 block_total: 0,
                 log_events: &[],
                 log_total: 0,
+                whois: None,
+                whois_enabled: true,
                 now: Utc::now(),
             },
         );
@@ -3599,5 +3992,76 @@ mod tests {
         assert!(html.contains("Permanently block"));
         assert!(html.contains("name=\"minutes\" value=\"0\""));
         assert!(html.contains("No stored detections"));
+    }
+
+    #[test]
+    fn ip_history_has_clear_headings_and_whois_section() {
+        let page = Page {
+            user: "alice",
+            csrf: "token",
+            breakglass: false,
+            mode: Mode::Enforce,
+            bind: "127.0.0.1:10707".parse().unwrap(),
+            version: "0.3.21",
+        };
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let strike = Strike {
+            src: ip,
+            count: 2,
+            first_seen: Utc::now(),
+            last_seen: Utc::now(),
+            last_reason: "scan".into(),
+        };
+        let whois = crate::db::WhoisEntry {
+            src: ip,
+            server: "whois.arin.net".into(),
+            ok: true,
+            fetched_at: Utc::now(),
+            summary: crate::whois::Summary {
+                netname: Some("EXAMPLE-NET".into()),
+                org: Some("Example Inc".into()),
+                country: Some("US".into()),
+                range: Some("203.0.113.0 - 203.0.113.255".into()),
+                abuse_email: Some("abuse@example.net".into()),
+            },
+            raw: "NetName: EXAMPLE-NET\n".into(),
+            last_error: String::new(),
+        };
+        let html = ip_history(
+            &page,
+            &IpHistory {
+                ip,
+                country: Some("US"),
+                asn: Some(64_500),
+                geo_loaded: true,
+                allowlisted: None,
+                active_block: None,
+                strike: Some(&strike),
+                detections: &[],
+                detection_total: 0,
+                blocks: &[],
+                block_total: 0,
+                log_events: &[],
+                log_total: 0,
+                whois: Some(&whois),
+                whois_enabled: true,
+                now: Utc::now(),
+            },
+        );
+        for heading in [
+            "Overview",
+            "Detection history",
+            "Block history",
+            "Strike record",
+            "WHOIS registration",
+            "Related log events",
+        ] {
+            assert!(html.contains(heading), "missing heading {heading}");
+        }
+        assert!(html.contains("whois.arin.net"));
+        assert!(html.contains("EXAMPLE-NET"));
+        assert!(html.contains("Example Inc"));
+        assert!(html.contains("abuse@example.net"));
+        assert!(html.contains("Raw WHOIS output"));
     }
 }

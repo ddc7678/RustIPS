@@ -17,7 +17,7 @@ use crate::model::{Actor, AllowlistEntry, Block, BlockState, Detection, Detector
 use crate::net::{self, Cidr};
 use crate::rules::{Rule, RuleRevision};
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 14;
 
 /// `(timestamp, actor, action, subject)` for the recent-activity view.
 pub type AuditRow = (DateTime<Utc>, String, String, String);
@@ -74,6 +74,20 @@ pub struct FirewallServiceRow {
     pub last_seen: DateTime<Utc>,
     pub dropped: bool,
     pub acknowledged: bool,
+}
+
+/// Cached WHOIS registration record for a strike source, shown in IP history.
+#[derive(Debug, Clone)]
+pub struct WhoisEntry {
+    pub src: IpAddr,
+    /// Registry that answered (after the IANA referral).
+    pub server: String,
+    /// `false` when the last attempt failed; `last_error` says why.
+    pub ok: bool,
+    pub fetched_at: DateTime<Utc>,
+    pub summary: crate::whois::Summary,
+    pub raw: String,
+    pub last_error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -447,10 +461,34 @@ impl Db {
                 "#,
             )?;
         }
+        if current < 13 {
+            tx.execute_batch(
+                r#"
+                ALTER TABLE detections ADD COLUMN severity TEXT NOT NULL DEFAULT 'info';
+                CREATE INDEX detections_severity ON detections(severity, ts_ms);
+                "#,
+            )?;
+        }
+        if current < 14 {
+            tx.execute_batch(
+                r#"
+                -- Cached WHOIS registration data for strike sources.
+                CREATE TABLE ip_whois (
+                    src           TEXT PRIMARY KEY,
+                    server        TEXT NOT NULL DEFAULT '',
+                    status        TEXT NOT NULL DEFAULT 'ok',
+                    fetched_at_ms INTEGER NOT NULL,
+                    summary_json  TEXT NOT NULL DEFAULT '{}',
+                    raw           TEXT NOT NULL DEFAULT '',
+                    last_error    TEXT NOT NULL DEFAULT ''
+                );
+                "#,
+            )?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         if current < 3 {
-            // A default set preserves the hard-coded 0.3.0 disposition policy
+            // A default set preserves the hard-coded 0.3.0 rules policy
             // and satisfies FR-128. Later edits replace it through the UI/CLI.
             self.seed_rules_if_empty()?;
         }
@@ -487,10 +525,16 @@ impl Db {
     // ---------------------------------------------------------------- detections
 
     pub fn insert_detection(&self, det: &Detection) -> Result<i64> {
+        self.insert_detection_with_severity(det, "info")
+    }
+
+    /// Insert a detection with the Rules-Engine-derived threat level (stored
+    /// in the `severity` column).
+    pub fn insert_detection_with_severity(&self, det: &Detection, severity: &str) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO detections
-             (ts_ms, last_seen_ms, detector, src, dst, dst_port, proto, count, window_s, metadata_json, evidence_log_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (ts_ms, last_seen_ms, detector, src, dst, dst_port, proto, count, window_s, metadata_json, evidence_log_id, severity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 ms(det.first_seen),
                 ms(det.last_seen),
@@ -503,9 +547,33 @@ impl Db {
                 det.window_secs as i64,
                 det.metadata.to_string(),
                 det.evidence_log_id,
+                severity,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn detection_by_id(&self, id: i64) -> Result<Option<Detection>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, ts_ms, last_seen_ms, detector, src, dst, dst_port, proto, count, window_s, metadata_json, evidence_log_id
+                 FROM detections WHERE id = ?1",
+                [id],
+                detection_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn detection_severity(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT severity FROM detections WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn detection_count(&self) -> Result<i64> {
@@ -541,38 +609,39 @@ impl Db {
         )?)
     }
 
-    /// One page of detections, optionally restricted to one detector.
+    /// One page of detections, optionally restricted to one detector and one
+    /// threat level.
     pub fn detections_page(
         &self,
         limit: u32,
         offset: u32,
         detector: Option<&str>,
+        severity: Option<&str>,
     ) -> Result<Vec<Detection>> {
-        if let Some(detector) = detector {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, ts_ms, last_seen_ms, detector, src, dst, dst_port, proto, count, window_s, metadata_json, evidence_log_id
-                 FROM detections WHERE detector = ?3 ORDER BY ts_ms DESC LIMIT ?1 OFFSET ?2",
-            )?;
-            let rows = stmt.query_map(params![limit, offset, detector], detection_from_row)?;
-            return Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?);
-        }
         let mut stmt = self.conn.prepare(
             "SELECT id, ts_ms, last_seen_ms, detector, src, dst, dst_port, proto, count, window_s, metadata_json, evidence_log_id
-             FROM detections ORDER BY ts_ms DESC LIMIT ?1 OFFSET ?2",
+             FROM detections
+             WHERE (?3 IS NULL OR detector = ?3) AND (?4 IS NULL OR severity = ?4)
+             ORDER BY ts_ms DESC LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map(params![limit, offset], detection_from_row)?;
+        let rows = stmt.query_map(
+            params![limit, offset, detector, severity],
+            detection_from_row,
+        )?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    pub fn detection_count_filtered(&self, detector: Option<&str>) -> Result<i64> {
-        match detector {
-            Some(detector) => Ok(self.conn.query_row(
-                "SELECT COUNT(*) FROM detections WHERE detector = ?1",
-                [detector],
-                |r| r.get(0),
-            )?),
-            None => self.detection_count(),
-        }
+    pub fn detection_count_filtered(
+        &self,
+        detector: Option<&str>,
+        severity: Option<&str>,
+    ) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM detections
+             WHERE (?1 IS NULL OR detector = ?1) AND (?2 IS NULL OR severity = ?2)",
+            params![detector, severity],
+            |r| r.get(0),
+        )?)
     }
 
     /// Detections recorded since `since`, for the dashboard counter.
@@ -652,7 +721,7 @@ impl Db {
         )
     }
 
-    /// As [`Db::upsert_block`], with the disposition rule recorded on the row.
+    /// As [`Db::upsert_block`], with the winning Rules Engine rule recorded on the row.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_block_with_rule(
         &self,
@@ -950,6 +1019,118 @@ impl Db {
         Ok(n)
     }
 
+    // ------------------------------------------------------------------- whois
+
+    /// Strike sources needing a WHOIS lookup: no cached record, a record older
+    /// than `refresh_days`, or a failed attempt at least an hour ago. Newest
+    /// strikes first, bounded so one poll cannot flood the registry.
+    pub fn whois_pending(
+        &self,
+        now: DateTime<Utc>,
+        refresh_days: u64,
+        limit: u32,
+    ) -> Result<Vec<IpAddr>> {
+        let refresh_cutoff = ms(now) - (refresh_days.max(1) as i64) * 86_400_000;
+        let retry_cutoff = ms(now) - 3_600_000;
+        let mut stmt = self.conn.prepare(
+            "SELECT s.src FROM strikes s
+             LEFT JOIN ip_whois w ON w.src = s.src
+             WHERE w.src IS NULL
+                OR (w.status = 'ok' AND w.fetched_at_ms < ?1)
+                OR (w.status != 'ok' AND w.fetched_at_ms < ?2)
+             ORDER BY s.last_seen_ms DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![refresh_cutoff, retry_cutoff, limit], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(ip) = row?.parse::<IpAddr>() {
+                out.push(ip);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The cached WHOIS record for one source, if any.
+    pub fn whois_for_src(&self, src: IpAddr) -> Result<Option<WhoisEntry>> {
+        let entry = self
+            .conn
+            .query_row(
+                "SELECT src, server, status, fetched_at_ms, summary_json, raw, last_error
+                 FROM ip_whois WHERE src = ?1",
+                [src.to_string()],
+                |r| {
+                    let summary_json: String = r.get(4)?;
+                    Ok(WhoisEntry {
+                        src: r
+                            .get::<_, String>(0)?
+                            .parse()
+                            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+                        server: r.get(1)?,
+                        ok: r.get::<_, String>(2)? == "ok",
+                        fetched_at: from_ms(r.get(3)?),
+                        summary: serde_json::from_str(&summary_json).unwrap_or_default(),
+                        raw: r.get(5)?,
+                        last_error: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(entry)
+    }
+
+    /// Store a successful lookup, replacing any previous record.
+    pub fn store_whois(
+        &self,
+        src: IpAddr,
+        answer: &crate::whois::Answer,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let summary = serde_json::to_string(&answer.summary)?;
+        self.conn.execute(
+            "INSERT INTO ip_whois (src, server, status, fetched_at_ms, summary_json, raw, last_error)
+             VALUES (?1, ?2, 'ok', ?3, ?4, ?5, '')
+             ON CONFLICT(src) DO UPDATE SET
+                 server = excluded.server,
+                 status = 'ok',
+                 fetched_at_ms = excluded.fetched_at_ms,
+                 summary_json = excluded.summary_json,
+                 raw = excluded.raw,
+                 last_error = ''",
+            params![src.to_string(), answer.server, ms(now), summary, answer.raw],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed lookup so the worker retries after a backoff instead of
+    /// hammering the registry every poll.
+    pub fn store_whois_error(&self, src: IpAddr, error: &str, now: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO ip_whois (src, server, status, fetched_at_ms, summary_json, raw, last_error)
+             VALUES (?1, '', 'error', ?2, '{}', '', ?3)
+             ON CONFLICT(src) DO UPDATE SET
+                 status = 'error',
+                 fetched_at_ms = excluded.fetched_at_ms,
+                 last_error = excluded.last_error",
+            params![
+                src.to_string(),
+                ms(now),
+                error.chars().take(500).collect::<String>()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Drop cached records whose source no longer has any strikes.
+    pub fn prune_whois(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM ip_whois WHERE src NOT IN (SELECT src FROM strikes)",
+            [],
+        )?)
+    }
+
     // ----------------------------------------------------------------- allowlist
 
     pub fn add_allowlist(&self, cidr: &Cidr, label: &str, implicit: bool, by: &str) -> Result<()> {
@@ -1177,6 +1358,22 @@ impl Db {
 
     pub fn recent_log_events(&self, limit: u32) -> Result<Vec<(LogEvent, Option<String>)>> {
         self.log_events_page(limit, 0, None, None)
+    }
+
+    pub fn log_event_by_id(&self, id: i64) -> Result<Option<(LogEvent, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT l.id, l.ts_ms, l.origin, l.source, l.unit, l.identifier, l.priority,
+                    l.host, l.pid, l.user, l.service, l.src_ip, l.action, l.outcome,
+                    l.method, l.path, l.status, l.template, l.message, l.cursor, l.parser,
+                    (SELECT d.detector FROM detections d
+                     WHERE d.evidence_log_id = l.id LIMIT 1)
+             FROM log_events l WHERE l.id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], log_event_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
     }
 
     pub fn log_event_count(&self, origin: Option<&str>, search: Option<&str>) -> Result<i64> {
@@ -1631,6 +1828,16 @@ impl Db {
             .unwrap_or(0))
     }
 
+    /// Signal the daemon that the rule set changed and must be recompiled.
+    /// Used by rule edits and by ladder edits, which change how `escalate`
+    /// actions compile.
+    pub fn bump_rules_version(&self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::bump_rules_version_tx(&tx, Utc::now())?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn bump_rules_version_tx(tx: &rusqlite::Transaction<'_>, now: DateTime<Utc>) -> Result<()> {
         let current: Option<String> = tx
             .query_row(
@@ -1661,7 +1868,7 @@ impl Db {
             "HTTP detectors escalate",
             "DET-11…15 escalate through the configured ladder.",
             100,
-            crate::rules::Severity::Warning,
+            crate::rules::ThreatLevel::Warning,
             crate::rules::RuleAction::Escalate { ladder: Vec::new() },
             None,
             "added for 0.3.2 packet HTTP detectors",
@@ -1674,7 +1881,7 @@ impl Db {
             "HTTP access-log scan escalate",
             "DET-23 HTTP access-log path/404 scan; ladder by default.",
             200,
-            crate::rules::Severity::Warning,
+            crate::rules::ThreatLevel::Warning,
             crate::rules::RuleAction::Escalate { ladder: Vec::new() },
             None,
             "added for 0.3.4 HTTP access-log detector",
@@ -1687,7 +1894,7 @@ impl Db {
             "Slow scan alert",
             "DET-20 long-window low-rate port scan; alert only by default.",
             150,
-            crate::rules::Severity::Warning,
+            crate::rules::ThreatLevel::Warning,
             crate::rules::RuleAction::Alert,
             None,
             "added for 0.3.3 slow-scan detector",
@@ -1700,7 +1907,7 @@ impl Db {
             "Honeypot block after 3 contacts",
             "DET-26: after 3 contacts to a honeypot port, block the source through the ladder.",
             250,
-            crate::rules::Severity::Critical,
+            crate::rules::ThreatLevel::Critical,
             crate::rules::RuleAction::Escalate { ladder: Vec::new() },
             Some(3),
             "added for 0.3.10 honeypot detector",
@@ -1713,7 +1920,7 @@ impl Db {
             "Firewall default-drop alert",
             "DET-27: the optional service firewall dropped or rejected an inbound packet. Alert only; the packet is already denied.",
             160,
-            crate::rules::Severity::Warning,
+            crate::rules::ThreatLevel::Warning,
             crate::rules::RuleAction::Alert,
             None,
             "added for the optional service firewall",
@@ -1769,7 +1976,7 @@ impl Db {
         name: &str,
         description: &str,
         priority: i32,
-        severity: crate::rules::Severity,
+        severity: crate::rules::ThreatLevel,
         action: crate::rules::RuleAction,
         min_count: Option<u64>,
         note: &str,
@@ -2717,7 +2924,7 @@ fn revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RuleRevision> 
         description: raw,
         enabled: false,
         priority: 0,
-        severity: crate::rules::Severity::Info,
+        severity: crate::rules::ThreatLevel::Info,
         dry_run: true,
         when: crate::rules::RuleMatch::default(),
         action: crate::rules::RuleAction::Alert,
@@ -2829,6 +3036,52 @@ mod tests {
         let later = Utc::now() + chrono::Duration::days(100);
         assert_eq!(db.decay_strikes(90, later).unwrap(), 1);
         assert_eq!(db.strike_count(ip).unwrap(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn whois_is_collected_for_strike_sources_and_refreshed() {
+        let (db, dir) = temp_db();
+        let ip: IpAddr = "203.0.113.20".parse().unwrap();
+        let now = Utc::now();
+        // No strike, no lookup.
+        assert!(db.whois_pending(now, 7, 10).unwrap().is_empty());
+        db.bump_strike(ip, "scan", now).unwrap();
+        assert_eq!(db.whois_pending(now, 7, 10).unwrap(), vec![ip]);
+
+        let answer = crate::whois::Answer {
+            server: "whois.arin.net".into(),
+            raw: "NetName: EXAMPLE\n".into(),
+            summary: crate::whois::Summary {
+                netname: Some("EXAMPLE".into()),
+                ..crate::whois::Summary::default()
+            },
+        };
+        db.store_whois(ip, &answer, now).unwrap();
+        // Fresh record: nothing pending, and the entry round-trips.
+        assert!(db.whois_pending(now, 7, 10).unwrap().is_empty());
+        let entry = db.whois_for_src(ip).unwrap().expect("whois entry");
+        assert!(entry.ok);
+        assert_eq!(entry.server, "whois.arin.net");
+        assert_eq!(entry.summary.netname.as_deref(), Some("EXAMPLE"));
+
+        // Older than the refresh window: pending again.
+        let later = now + chrono::Duration::days(8);
+        assert_eq!(db.whois_pending(later, 7, 10).unwrap(), vec![ip]);
+
+        // A failed attempt backs off for an hour, then retries.
+        db.store_whois_error(ip, "timeout", later).unwrap();
+        assert!(db.whois_pending(later, 7, 10).unwrap().is_empty());
+        let after_backoff = later + chrono::Duration::hours(2);
+        assert_eq!(db.whois_pending(after_backoff, 7, 10).unwrap(), vec![ip]);
+        let entry = db.whois_for_src(ip).unwrap().expect("whois entry");
+        assert!(!entry.ok);
+        assert_eq!(entry.last_error, "timeout");
+
+        // Records without strikes are pruned.
+        db.reset_strike(ip).unwrap();
+        assert_eq!(db.prune_whois().unwrap(), 1);
+        assert!(db.whois_for_src(ip).unwrap().is_none());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2993,7 +3246,7 @@ mod tests {
             description: String::new(),
             enabled: true,
             priority: 100,
-            severity: crate::rules::Severity::Warning,
+            severity: crate::rules::ThreatLevel::Warning,
             dry_run: false,
             when: crate::rules::RuleMatch::default(),
             action: crate::rules::RuleAction::BlockTemp {

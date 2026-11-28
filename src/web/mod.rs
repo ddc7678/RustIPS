@@ -38,7 +38,7 @@ use crate::geo::GeoHandle;
 use crate::model::{Actor as ModelActor, BlockState};
 use crate::net::{self, Cidr};
 use crate::paths::Layout;
-use crate::rules::{History, RuleForm, RuleSet};
+use crate::rules::{Evaluation, History, RuleForm, RuleSet};
 use crate::web::session::{SessionView, Sessions};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -904,6 +904,7 @@ fn authenticated(ctx: &Ctx, request: &Request) -> Response {
         ("GET", "/api/summary") => api_summary(ctx),
         ("GET", "/api/system") => api_system(ctx, request),
         ("GET", "/api/ip") => api_ip(ctx, &view, request),
+        ("GET", "/api/evidence") => api_evidence(ctx, &view, request),
         ("GET", "/partial/detections") => partial_detections(ctx, &view, request),
         ("GET", "/partial/blocks") => partial_blocks(ctx, &view),
         ("POST", "/logout") => do_logout(ctx, &token, &view),
@@ -938,6 +939,8 @@ fn authenticated(ctx: &Ctx, request: &Request) -> Response {
         ("POST", "/alerts/settings") => do_alert_settings(ctx, &view, request),
         ("POST", "/settings/web") => do_settings(ctx, &view, request),
         ("POST", "/settings/reset") => do_settings_reset(ctx, &view),
+        ("POST", "/settings/ladder") => do_ladder_save(ctx, &view, request),
+        ("POST", "/settings/ladder/reset") => do_ladder_reset(ctx, &view),
         ("POST", "/settings/geo-colors") => do_country_color_save(ctx, &view, request),
         ("POST", "/settings/geo-colors/default") => do_country_default_save(ctx, &view, request),
         ("POST", "/settings/geo-colors/delete") => do_country_color_delete(ctx, &view, request),
@@ -1333,6 +1336,7 @@ fn api_ip(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
     let log_events = db.log_events_for_src(ip, 100).unwrap_or_default();
     let log_total = db.log_event_count_for_src(ip).unwrap_or(0);
     let strike = db.strike_for_src(ip).ok().flatten();
+    let whois = db.whois_for_src(ip).ok().flatten();
     let active_block = db.active_block(ip).ok().flatten();
     let allowlisted = db
         .list_allowlist()
@@ -1367,10 +1371,71 @@ fn api_ip(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
             block_total,
             log_events: &log_events,
             log_total,
+            whois: whois.as_ref(),
+            whois_enabled: ctx.cfg.whois.enabled,
             now: Utc::now(),
         },
     );
     Response::text(200, "text/html; charset=utf-8", &html)
+}
+
+fn api_evidence(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
+    let db = match open_db(ctx) {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
+    if let Some(id) = request
+        .param("detection")
+        .and_then(|value| value.parse::<i64>().ok())
+    {
+        let detection = match db.detection_by_id(id) {
+            Ok(Some(detection)) => detection,
+            Ok(None) => {
+                return Response::error(
+                    404,
+                    "Evidence not found",
+                    "That detection no longer exists.",
+                );
+            }
+            Err(e) => return Response::error(500, "Evidence unavailable", &e.to_string()),
+        };
+        let severity = db.detection_severity(id).ok().flatten();
+        let log = detection
+            .evidence_log_id
+            .and_then(|id| db.log_event_by_id(id).ok().flatten());
+        return Response::text(
+            200,
+            "text/html; charset=utf-8",
+            &pages::evidence(
+                &page(ctx, view),
+                Some(&detection),
+                severity.as_deref(),
+                log.as_ref(),
+            ),
+        );
+    }
+    if let Some(id) = request
+        .param("log")
+        .and_then(|value| value.parse::<i64>().ok())
+    {
+        let log = match db.log_event_by_id(id) {
+            Ok(Some(log)) => log,
+            Ok(None) => {
+                return Response::error(
+                    404,
+                    "Evidence not found",
+                    "That log event no longer exists.",
+                );
+            }
+            Err(e) => return Response::error(500, "Evidence unavailable", &e.to_string()),
+        };
+        return Response::text(
+            200,
+            "text/html; charset=utf-8",
+            &pages::evidence(&page(ctx, view), None, None, Some(&log)),
+        );
+    }
+    Response::error(400, "Missing evidence", "Pass ?detection=ID or ?log=ID.")
 }
 
 fn readyz(ctx: &Ctx) -> Response {
@@ -1509,6 +1574,15 @@ fn detector_filter(request: &Request) -> Option<String> {
     }
 }
 
+fn severity_filter(request: &Request) -> Option<String> {
+    match request.param("severity").unwrap_or("").trim() {
+        "critical" => Some("critical".into()),
+        "warning" => Some("warning".into()),
+        "info" => Some("info".into()),
+        _ => None,
+    }
+}
+
 fn page_number(request: &Request) -> u32 {
     request
         .param("page")
@@ -1523,15 +1597,30 @@ fn page_detections(ctx: &Ctx, view: &SessionView, request: &Request) -> Response
         Err(response) => return response,
     };
     let detector = detector_filter(request);
+    let severity = severity_filter(request);
     let page_no = page_number(request);
     let total = db
-        .detection_count_filtered(detector.as_deref())
+        .detection_count_filtered(detector.as_deref(), severity.as_deref())
         .unwrap_or(0);
+    let counts = pages::DetectionCounts {
+        all: db
+            .detection_count_filtered(detector.as_deref(), None)
+            .unwrap_or(0),
+        critical: db
+            .detection_count_filtered(detector.as_deref(), Some("critical"))
+            .unwrap_or(0),
+        warning: db
+            .detection_count_filtered(detector.as_deref(), Some("warning"))
+            .unwrap_or(0),
+        info: db
+            .detection_count_filtered(detector.as_deref(), Some("info"))
+            .unwrap_or(0),
+    };
     let pages = ((total + PAGE_SIZE as i64 - 1) / PAGE_SIZE as i64).max(1) as u32;
     let page_no = page_no.min(pages);
     let offset = (page_no - 1) * PAGE_SIZE;
     let rows = db
-        .detections_page(PAGE_SIZE, offset, detector.as_deref())
+        .detections_page(PAGE_SIZE, offset, detector.as_deref(), severity.as_deref())
         .unwrap_or_default();
     let geo = geo_data(ctx);
     let body = pages::detections(
@@ -1541,21 +1630,35 @@ fn page_detections(ctx: &Ctx, view: &SessionView, request: &Request) -> Response
         pages,
         total,
         detector.as_deref().unwrap_or(""),
+        severity.as_deref().unwrap_or(""),
+        &counts,
         &geo,
     );
-    Response::html(with_partial(body, detector.as_deref(), page_no))
+    Response::html(with_partial(
+        body,
+        detector.as_deref(),
+        severity.as_deref(),
+        page_no,
+    ))
 }
 
 /// Add the `data-partial` attribute to `<body>` without another copy of the
 /// layout. The attribute is a fixed, server-built path.
-fn with_partial(html: String, detector: Option<&str>, page_no: u32) -> String {
-    let partial = match detector {
-        Some(detector) => format!(
-            "/partial/detections?detector={}&page={page_no}",
-            pages::esc(detector)
-        ),
-        None => format!("/partial/detections?page={page_no}"),
-    };
+fn with_partial(
+    html: String,
+    detector: Option<&str>,
+    severity: Option<&str>,
+    page_no: u32,
+) -> String {
+    let mut query = Vec::new();
+    if let Some(detector) = detector {
+        query.push(format!("detector={}", pages::esc(detector)));
+    }
+    if let Some(severity) = severity {
+        query.push(format!("severity={}", pages::esc(severity)));
+    }
+    query.push(format!("page={page_no}"));
+    let partial = format!("/partial/detections?{}", query.join("&"));
     html.replacen(
         "<body data-live=\"1\">",
         &format!("<body data-live=\"1\" data-partial=\"{partial}\">"),
@@ -1569,10 +1672,11 @@ fn partial_detections(ctx: &Ctx, view: &SessionView, request: &Request) -> Respo
         Err(response) => return response,
     };
     let detector = detector_filter(request);
+    let severity = severity_filter(request);
     let page_no = page_number(request);
     let offset = (page_no - 1) * PAGE_SIZE;
     let rows = db
-        .detections_page(PAGE_SIZE, offset, detector.as_deref())
+        .detections_page(PAGE_SIZE, offset, detector.as_deref(), severity.as_deref())
         .unwrap_or_default();
     let geo = geo_data(ctx);
     Response::html(pages::detection_rows(&page(ctx, view), &rows, &geo))
@@ -2565,7 +2669,12 @@ fn do_rule_save(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
             return Response::html(pages::rule_form(&page(ctx, view), &form, Some(&error)));
         }
     };
-    if let Err(errors) = RuleSet::compile(vec![rule.clone()], &ctx.cfg.ladder.steps) {
+    let db = match open_db(ctx) {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
+    let ladder = crate::ladder::effective_steps(&db, &ctx.cfg);
+    if let Err(errors) = RuleSet::compile(vec![rule.clone()], &ladder) {
         let detail = errors
             .iter()
             .map(|error| error.to_string())
@@ -2573,10 +2682,6 @@ fn do_rule_save(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
             .join("; ");
         return Response::html(pages::rule_form(&page(ctx, view), &form, Some(&detail)));
     }
-    let db = match open_db(ctx) {
-        Ok(db) => db,
-        Err(response) => return response,
-    };
     let by = format!("admin:{}", view.user);
     match db.save_rule(&rule, &by, &note) {
         Ok(stored) => {
@@ -2712,7 +2817,12 @@ fn do_rule_import(ctx: &Ctx, view: &SessionView, request: &Request) -> Response 
             );
         }
     };
-    if let Err(errors) = RuleSet::compile(rules.clone(), &ctx.cfg.ladder.steps) {
+    let db = match open_db(ctx) {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
+    let ladder = crate::ladder::effective_steps(&db, &ctx.cfg);
+    if let Err(errors) = RuleSet::compile(rules.clone(), &ladder) {
         let detail = errors
             .iter()
             .map(|error| error.to_string())
@@ -2720,10 +2830,6 @@ fn do_rule_import(ctx: &Ctx, view: &SessionView, request: &Request) -> Response 
             .join("; ");
         return Response::error(400, "Rules rejected", &detail);
     }
-    let db = match open_db(ctx) {
-        Ok(db) => db,
-        Err(response) => return response,
-    };
     match db.replace_rules(&rules, &format!("admin:{}", view.user), "import via UI") {
         Ok(()) => {
             audit(
@@ -2800,7 +2906,8 @@ fn page_rule_check(ctx: &Ctx, view: &SessionView) -> Response {
         Err(response) => return response,
     };
     let stored = db.list_rules().unwrap_or_default();
-    let set = match RuleSet::compile(stored, &ctx.cfg.ladder.steps) {
+    let ladder = crate::ladder::effective_steps(&db, &ctx.cfg);
+    let set = match RuleSet::compile(stored, &ladder) {
         Ok(set) => set,
         Err(errors) => {
             let geo = geo_data(ctx);
@@ -2823,7 +2930,7 @@ fn page_rule_check(ctx: &Ctx, view: &SessionView) -> Response {
             let data = ctx.geo.read().unwrap_or_else(|poison| poison.into_inner());
             data.lookup(detection.src)
         };
-        let decision = set.evaluate(&detection, &history, &geo_info);
+        let decision = set.evaluate(&Evaluation::new(&detection, &history, &geo_info));
         evaluated.push((detection, decision));
     }
     let geo = geo_data(ctx);
@@ -3230,7 +3337,14 @@ fn page_strikes(ctx: &Ctx, view: &SessionView) -> Response {
     };
     let rows = db.list_strikes().unwrap_or_default();
     let geo = geo_data(ctx);
-    Response::html(pages::strikes(&page(ctx, view), &rows, &ctx.cfg, &geo))
+    let steps = crate::ladder::effective_steps(&db, &ctx.cfg);
+    Response::html(pages::strikes(
+        &page(ctx, view),
+        &rows,
+        &ctx.cfg,
+        &steps,
+        &geo,
+    ))
 }
 
 // ------------------------------------------------------------------- allowlist
@@ -3356,6 +3470,9 @@ fn page_settings(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
 
     let alert_stats = db.alert_stats().unwrap_or_default();
     let alert_targets = db.list_alert_targets().unwrap_or_default().len();
+    let ladder_custom = crate::ladder::load(&db).is_some();
+    let ladder_steps =
+        crate::ladder::load(&db).unwrap_or_else(|| crate::ladder::from_config(&ctx.cfg));
     Response::html(pages::settings(
         &page(ctx, view),
         &ctx.cfg,
@@ -3371,6 +3488,8 @@ fn page_settings(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
         port_value,
         &alert_stats,
         alert_targets,
+        &ladder_steps,
+        ladder_custom,
         notice.as_deref(),
     ))
 }
@@ -3455,6 +3574,115 @@ fn do_settings_reset(ctx: &Ctx, view: &SessionView) -> Response {
         "web bind/port override removed",
     );
     Response::redirect("/settings?notice=reset")
+}
+
+/// Parse and save the escalation ladder editor. Rows arrive as indexed form
+/// fields (`strike_0`, `value_0`, `unit_0`, `remove_0`, …) plus a `rows` count.
+fn do_ladder_save(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
+    // Rows arrive with indexed names; removed rows leave gaps, which parse as
+    // blank and are skipped. The cap is defensive only — validate() enforces
+    // the real step limit.
+    let rows: usize = request
+        .param("rows")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+        .min(1024);
+    let mut steps = Vec::new();
+    for index in 0..rows {
+        if request.param(&format!("remove_{index}")) == Some("yes") {
+            continue;
+        }
+        let strike_raw = request
+            .param(&format!("strike_{index}"))
+            .unwrap_or("")
+            .trim();
+        let value_raw = request
+            .param(&format!("value_{index}"))
+            .unwrap_or("")
+            .trim();
+        let unit = request
+            .param(&format!("unit_{index}"))
+            .unwrap_or("hours")
+            .trim();
+        // The blank add-row is skipped unless something was typed into it.
+        if strike_raw.is_empty() && value_raw.is_empty() {
+            continue;
+        }
+        let Ok(strike) = strike_raw.parse::<u32>() else {
+            return Response::redirect("/settings?notice=ladder_invalid");
+        };
+        let duration = if unit == "permanent" {
+            crate::config::BlockDuration::Permanent
+        } else {
+            let Ok(value) = value_raw.parse::<i64>() else {
+                return Response::redirect("/settings?notice=ladder_invalid");
+            };
+            let Some(mult) = crate::ladder::unit_secs(unit) else {
+                return Response::redirect("/settings?notice=ladder_invalid");
+            };
+            if !(1..=5_256_000).contains(&value) {
+                return Response::redirect("/settings?notice=ladder_invalid");
+            }
+            crate::config::BlockDuration::Temporary(value * mult)
+        };
+        steps.push(crate::ladder::LadderStep { strike, duration });
+    }
+    let steps = match crate::ladder::validate(steps) {
+        Ok(steps) => steps,
+        Err(_) => return Response::redirect("/settings?notice=ladder_invalid"),
+    };
+
+    let db = match open_db(ctx) {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
+    let document = serde_json::json!(steps);
+    if let Err(e) = db
+        .set_setting(crate::ladder::SETTING_KEY, &document)
+        .and_then(|()| db.bump_rules_version())
+    {
+        tracing::warn!("ladder save failed: {e}");
+        return Response::error(500, "Ladder unchanged", "The ladder could not be saved.");
+    }
+    let detail = steps
+        .iter()
+        .map(|step| format!("strike {} -> {}", step.strike, step.duration))
+        .collect::<Vec<_>>()
+        .join(", ");
+    audit(
+        ctx,
+        &ModelActor::Admin(view.user.clone()),
+        "settings.ladder",
+        "",
+        &detail,
+    );
+    Response::redirect("/settings?notice=ladder_saved")
+}
+
+fn do_ladder_reset(ctx: &Ctx, view: &SessionView) -> Response {
+    let db = match open_db(ctx) {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
+    if let Err(e) = db
+        .delete_setting(crate::ladder::SETTING_KEY)
+        .and_then(|()| db.bump_rules_version())
+    {
+        tracing::warn!("ladder reset failed: {e}");
+        return Response::error(
+            500,
+            "Ladder unchanged",
+            "The override could not be removed.",
+        );
+    }
+    audit(
+        ctx,
+        &ModelActor::Admin(view.user.clone()),
+        "settings.ladder.reset",
+        "",
+        "custom ladder removed; configured defaults apply",
+    );
+    Response::redirect("/settings?notice=ladder_reset")
 }
 
 fn do_country_color_save(ctx: &Ctx, view: &SessionView, request: &Request) -> Response {
@@ -3748,6 +3976,15 @@ fn notice_text(code: &str) -> Option<&'static str> {
         "reset" => {
             Some("Binding override removed. The configuration file applies after a restart.")
         }
+        "ladder_saved" => {
+            Some("Escalation ladder saved. The Rules Engine applies it within a second.")
+        }
+        "ladder_reset" => {
+            Some("Custom ladder removed. The configured defaults apply within a second.")
+        }
+        "ladder_invalid" => Some(
+            "Ladder unchanged: strikes must be unique numbers 1..=1000, durations positive, and at least one step is required.",
+        ),
         "country_color_saved" => Some("Country badge color saved."),
         "country_default_saved" => Some("Default country badge color saved."),
         "country_color_removed" => Some("Country badge color removed."),

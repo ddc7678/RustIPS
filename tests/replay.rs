@@ -79,8 +79,10 @@ fn replay_records_detections_and_blocks_nothing_in_observe_mode() {
     let pcap_path = dir.join("scan.pcap");
     std::fs::write(&pcap_path, write_pcap(&packets, 1)).unwrap();
 
-    let cfg = Config::parse(std::path::Path::new("test.toml"), DEFAULT_CONFIG_TOML).unwrap();
+    let mut cfg = Config::parse(std::path::Path::new("test.toml"), DEFAULT_CONFIG_TOML).unwrap();
     assert_eq!(cfg.mode, Mode::Observe);
+    // Keep the test hermetic: no external WHOIS queries.
+    cfg.whois.enabled = false;
 
     daemon::run(
         &layout,

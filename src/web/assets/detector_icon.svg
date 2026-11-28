@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <!-- Outer radar / detection rings; color follows the active theme. -->
+  <path d="M8 1.5C4.41015 1.5 1.5 4.41015 1.5 8C1.5 11.5899 4.41015 14.5 8 14.5C11.5899 14.5 14.5 11.5899 14.5 8"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"/>
+
+  <path d="M8 4.5C6.067 4.5 4.5 6.067 4.5 8C4.5 9.933 6.067 11.5 8 11.5C9.933 11.5 11.5 9.933 11.5 8"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"/>
+
+  <!-- Radar sweep and detected nodes keep the RustIPS red accent. -->
+  <line x1="8" y1="8" x2="12.5" y2="3.5"
+        stroke="#bd101b"
+        stroke-width="1.5"
+        stroke-linecap="round"/>
+
+  <circle cx="8" cy="8" r="1.75" fill="#bd101b"/>
+  <circle cx="12.5" cy="3.5" r="1.75" fill="#bd101b"/>
+</svg>

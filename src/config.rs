@@ -129,6 +129,8 @@ pub struct Config {
     #[serde(default)]
     pub geo: Geo,
     #[serde(default)]
+    pub whois: Whois,
+    #[serde(default)]
     pub alerts: Alerts,
     #[serde(default)]
     pub allowlist: AllowlistCfg,
@@ -487,7 +489,7 @@ impl Default for Detection {
     }
 }
 
-/// GeoIP/ASN enrichment (FR-160…169). Disposition-only: never a detector.
+/// GeoIP/ASN enrichment (FR-160…169). Rules-Engine-only: never a detector.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Geo {
@@ -515,6 +517,56 @@ impl Default for Geo {
                     .into(),
             checksum_base_url:
                 "https://github.com/sapics/ip-location-db/releases/download/checksum".into(),
+        }
+    }
+}
+
+/// WHOIS registration lookups for sources that earn a strike.
+///
+/// Best-effort enrichment shown in the IP history dialog: a background worker
+/// queries the regional registry (via the IANA referral) over TCP port 43 and
+/// caches the result. It never blocks detection, the Rules Engine or
+/// enforcement, and a failed lookup is retried later.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Whois {
+    /// On by default; lookups only happen for sources with a strike.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Referral starting point; the RIR answer is followed automatically.
+    #[serde(default = "default_whois_server")]
+    pub server: String,
+    #[serde(default = "default_whois_timeout")]
+    pub timeout_secs: u64,
+    /// Re-query a cached record after this many days.
+    #[serde(default = "default_whois_refresh_days")]
+    pub refresh_days: u64,
+    /// How often the worker scans for strike sources needing a lookup.
+    #[serde(default = "default_whois_poll_secs")]
+    pub poll_secs: u64,
+}
+
+fn default_whois_server() -> String {
+    "whois.iana.org".into()
+}
+fn default_whois_timeout() -> u64 {
+    10
+}
+fn default_whois_refresh_days() -> u64 {
+    7
+}
+fn default_whois_poll_secs() -> u64 {
+    30
+}
+
+impl Default for Whois {
+    fn default() -> Self {
+        Whois {
+            enabled: true,
+            server: default_whois_server(),
+            timeout_secs: default_whois_timeout(),
+            refresh_days: default_whois_refresh_days(),
+            poll_secs: default_whois_poll_secs(),
         }
     }
 }
@@ -1157,13 +1209,23 @@ http_scan_404 = 15
 http_scan_window_secs = 30
 
 [geo]
-# Disposition-only GeoIP/ASN enrichment. Off by default: enabling it makes
+# Rules-Engine-only GeoIP/ASN enrichment. Off by default: enabling it makes
 # external requests to the configured release endpoints.
 enabled = false
 update_hours = 24
 country_base_url = "https://github.com/sapics/ip-location-db/releases/download/latest/user-country"
 asn_base_url = "https://github.com/sapics/ip-location-db/releases/download/latest/origin-asn"
 checksum_base_url = "https://github.com/sapics/ip-location-db/releases/download/checksum"
+
+[whois]
+# Collect WHOIS registration data for any source IP that earns a strike and
+# show it in the IP history dialog. Best-effort: a background worker queries
+# the registry over TCP port 43 and caches the answer; failures are retried.
+enabled = true
+server = "whois.iana.org"
+timeout_secs = 10
+refresh_days = 7
+poll_secs = 30
 
 [alerts]
 # Generic outbound webhook. Disabled by default; JSON POST only.

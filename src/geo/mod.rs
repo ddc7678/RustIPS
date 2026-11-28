@@ -1,4 +1,4 @@
-//! Disposition-only GeoIP/ASN enrichment (FR-160…169).
+//! Rules-Engine-only GeoIP/ASN enrichment (FR-160…169).
 //!
 //! The runtime format is a compact, sorted range index built from the
 //! `ip-location-db` CSV releases. It is loaded into memory as a single byte
@@ -6,8 +6,8 @@
 //! (country) or 12 bytes (ASN), a v6 record is 34 or 36 bytes. The shipped
 //! country + ASN indexes occupy roughly 23 MB, under the FR-162 budget.
 //!
-//! Geo data never feeds a detector. Only `record_detection` consults it, after
-//! a real detection has happened, to evaluate disposition rules.
+//! Geo data never feeds a detector. Only `process_detection` consults it, after
+//! a real detection has happened, as input to the Rules Engine.
 
 pub mod update;
 
@@ -237,7 +237,7 @@ impl GeoIndex {
     }
 }
 
-/// Lookup result attached to a detection for disposition rules.
+/// Lookup result attached to a detection for the Rules Engine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GeoInfo {
     pub country: Option<String>,

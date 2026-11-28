@@ -1,5 +1,10 @@
-//! The daemon: capture → decode → detect → dispose → enforce, plus the
+//! The daemon: detectors → Rules Engine → enforcement, plus the
 //! maintenance threads that make the failure policy real.
+//!
+//! Flow: capture → decode → detectors. Every detector observation is submitted
+//! to [`process_detection`], the single entry point that hands the data to the
+//! Rules Engine ([`crate::rules`]) for assessment, applies the resulting threat
+//! level and action, and enforces blocks.
 //!
 //! Ownership rules:
 //! * One `Db` per thread (SQLite WAL, independent connections).
@@ -29,7 +34,7 @@ use crate::geo::GeoHandle;
 use crate::model::{Actor, BlockState, Detection};
 use crate::net::{self, Cidr};
 use crate::paths::Layout;
-use crate::rules::{DecisionAction, History, RuleSet, RulesHandle};
+use crate::rules::{DecisionAction, Evaluation, History, RuleSet, RulesHandle};
 
 pub struct Options {
     pub pcap: Option<PathBuf>,
@@ -228,6 +233,7 @@ pub fn run(layout: &Layout, cfg: Config, opts: Options) -> Result<()> {
         tracing::warn!("cannot bootstrap the legacy webhook target: {e}");
     }
     let alerts = crate::alerts::spawn(layout.db.clone(), stop.clone(), stats.clone());
+    let whois_worker = crate::whois::spawn(layout.db.clone(), cfg.whois.clone(), stop.clone());
 
     tracing::info!(
         mode = %cfg.mode,
@@ -331,6 +337,7 @@ pub fn run(layout: &Layout, cfg: Config, opts: Options) -> Result<()> {
     let _ = scheduler.join();
     let _ = geo_updater.join();
     let _ = alerts.join();
+    let _ = whois_worker.join();
     db.audit(
         &Actor::System,
         "daemon.stop",
@@ -480,16 +487,18 @@ fn handle_packet(
             evidence_log_id: None,
             id: None,
         };
-        record_detection(db, cfg, &allow[..], enforcer, stats, rules, geo, det, now)?;
+        process_detection(db, cfg, &allow[..], enforcer, stats, rules, geo, det, now)?;
     }
     Ok(())
 }
 
 /// Load and validate the stored rule set, falling back to the shipped
 /// defaults if the database is empty, unreadable or invalid (FR-126).
+/// The ladder comes from the Settings editor when one is stored.
 fn load_rules(db: &Db, cfg: &Config) -> RuleSet {
+    let ladder = crate::ladder::effective_steps(db, cfg);
     match db.list_rules() {
-        Ok(rules) if !rules.is_empty() => match RuleSet::compile(rules, &cfg.ladder.steps) {
+        Ok(rules) if !rules.is_empty() => match RuleSet::compile(rules, &ladder) {
             Ok(set) => set,
             Err(errors) => {
                 let detail = errors
@@ -499,7 +508,7 @@ fn load_rules(db: &Db, cfg: &Config) -> RuleSet {
                     .join("; ");
                 tracing::error!(errors = %detail, "stored rules failed validation; using shipped defaults");
                 let _ = db.audit(&Actor::System, "rules.load_failed", "", &detail);
-                RuleSet::defaults(&cfg.ladder.steps)
+                RuleSet::defaults(&ladder)
             }
         },
         Ok(_) => {
@@ -507,27 +516,30 @@ fn load_rules(db: &Db, cfg: &Config) -> RuleSet {
                 tracing::error!("cannot seed default rules: {e}");
             }
             match db.list_rules() {
-                Ok(rules) if !rules.is_empty() => RuleSet::compile(rules, &cfg.ladder.steps)
-                    .unwrap_or_else(|_| RuleSet::defaults(&cfg.ladder.steps)),
-                _ => RuleSet::defaults(&cfg.ladder.steps),
+                Ok(rules) if !rules.is_empty() => {
+                    RuleSet::compile(rules, &ladder).unwrap_or_else(|_| RuleSet::defaults(&ladder))
+                }
+                _ => RuleSet::defaults(&ladder),
             }
         }
         Err(e) => {
             tracing::error!("cannot read rules: {e}; using shipped defaults");
-            RuleSet::defaults(&cfg.ladder.steps)
+            RuleSet::defaults(&ladder)
         }
     }
 }
 
-/// Shared detection disposition for packet and log detectors (FR-309, FR-120).
+/// The single entry point every detector submits to: packet, HTTP and host-log
+/// detections all flow through here into the Rules Engine (FR-309, FR-120).
 ///
-/// Order matters: record the evidence first, then evaluate rules, apply tags,
-/// check implicit/allowlisted sources, then observe/dry-run and enforcement.
-/// Log detections without a derivable source address never block, whatever the
-/// rules say. The rule engine is pure; this function supplies the history
-/// snapshot and owns the side effects.
+/// Order matters: the Rules Engine assesses the common [`Evaluation`] input
+/// first so its threat level is stored with the evidence, then the winning
+/// action is applied — tags, implicit/allowlisted sources, observe/dry-run and
+/// enforcement. Log detections without a derivable source address never block,
+/// whatever the rules say. The engine is pure; this function supplies the
+/// history snapshot and owns the side effects.
 #[allow(clippy::too_many_arguments)]
-pub fn record_detection(
+pub fn process_detection(
     db: &Db,
     cfg: &Config,
     allow: &[Cidr],
@@ -543,9 +555,6 @@ pub fn record_detection(
         return Ok(());
     }
     stats.detections.fetch_add(1, Ordering::Relaxed);
-    let id = db.insert_detection(&det)?;
-    det.id = Some(id);
-    tracing::info!(detection = %det.summary(), "detection");
 
     let history = if det.has_source() {
         History {
@@ -562,8 +571,12 @@ pub fn record_detection(
     };
     let decision = {
         let set = rules.read().unwrap_or_else(|poison| poison.into_inner());
-        set.evaluate(&det, &history, &geo_info)
+        set.evaluate(&Evaluation::new(&det, &history, &geo_info))
     };
+    let id = db.insert_detection_with_severity(&det, decision.threat_level.as_str())?;
+    det.id = Some(id);
+    tracing::info!(detection = %det.summary(), threat_level = %decision.threat_level.as_str(), "detection");
+
     if !decision.tags.is_empty() {
         let _ = db.add_detection_tags(id, &decision.tags);
     }
@@ -879,12 +892,13 @@ fn scheduler_loop(
             first_sample = false;
         }
 
-        // Pick up rule edits made by the UI or CLI. A failed load keeps the
-        // last-good in-memory set and records why (FR-126).
+        // Pick up rule and ladder edits made by the UI or CLI. A failed load
+        // keeps the last-good in-memory set and records why (FR-126).
         let current_version = db.rules_version().unwrap_or(rules_version);
         if current_version != rules_version {
+            let ladder = crate::ladder::effective_steps(&db, &cfg);
             match db.list_rules() {
-                Ok(list) if !list.is_empty() => match RuleSet::compile(list, &cfg.ladder.steps) {
+                Ok(list) if !list.is_empty() => match RuleSet::compile(list, &ladder) {
                     Ok(set) => {
                         *rules.write().unwrap_or_else(|poison| poison.into_inner()) = set;
                         tracing::info!(version = current_version, "rules reloaded");
@@ -1006,6 +1020,11 @@ fn scheduler_loop(
                 Err(e) => tracing::error!("alert queue prune failed: {e}"),
             }
             let _ = db.prune_firewall_services(Utc::now() - chrono::Duration::days(30));
+            match db.prune_whois() {
+                Ok(n) if n > 0 => tracing::info!(records = n, "whois cache prune"),
+                Ok(_) => {}
+                Err(e) => tracing::error!("whois cache prune failed: {e}"),
+            }
             if let Err(e) = db.optimize() {
                 tracing::warn!("database optimisation skipped: {e}");
             }
@@ -1033,7 +1052,7 @@ mod tests {
     use super::*;
     use crate::config::DEFAULT_CONFIG_TOML;
     use crate::model::Proto;
-    use crate::rules::{Rule, RuleAction, RuleMatch, Severity};
+    use crate::rules::{Rule, RuleAction, RuleMatch, ThreatLevel};
     use std::path::Path;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1071,7 +1090,7 @@ mod tests {
             description: String::new(),
             enabled: true,
             priority: 100,
-            severity: Severity::Warning,
+            severity: ThreatLevel::Warning,
             dry_run,
             when: RuleMatch::default(),
             action,
@@ -1099,7 +1118,7 @@ mod tests {
         let stats = Arc::new(Stats::new());
         let enforcer: Arc<dyn Enforcer> = Arc::new(DryRunEnforcer);
         let geo = crate::geo::empty_handle();
-        record_detection(
+        process_detection(
             &db,
             &cfg,
             &[],
@@ -1139,7 +1158,7 @@ mod tests {
             let stats = Arc::new(Stats::new());
             let enforcer: Arc<dyn Enforcer> = Arc::new(DryRunEnforcer);
             let geo = crate::geo::empty_handle();
-            record_detection(
+            process_detection(
                 &db,
                 &cfg,
                 &[],
@@ -1177,7 +1196,7 @@ mod tests {
         let stats = Arc::new(Stats::new());
         db.set_detector_enabled(crate::model::Detector::VerticalScan, false)
             .unwrap();
-        record_detection(
+        process_detection(
             &db,
             &cfg,
             &[],
@@ -1199,7 +1218,7 @@ mod tests {
 
         db.set_detector_enabled(crate::model::Detector::VerticalScan, true)
             .unwrap();
-        record_detection(
+        process_detection(
             &db,
             &cfg,
             &[],
@@ -1227,7 +1246,7 @@ mod tests {
         let stats = Arc::new(Stats::new());
         let now = Utc::now();
         for offset in [0, 1] {
-            record_detection(
+            process_detection(
                 &db,
                 &cfg,
                 &[],
@@ -1261,7 +1280,7 @@ mod tests {
         let enforcer: Arc<dyn Enforcer> = Arc::new(DryRunEnforcer);
         let stats = Arc::new(Stats::new());
         let allow = vec![crate::net::Cidr::parse("203.0.113.0/24").unwrap()];
-        record_detection(
+        process_detection(
             &db,
             &cfg,
             &allow,
@@ -1288,6 +1307,95 @@ mod tests {
     }
 
     #[test]
+    fn detection_threat_level_comes_from_the_winning_rule() {
+        let dir = temp_dir("severity");
+        let mut cfg = Config::parse(Path::new("test.toml"), DEFAULT_CONFIG_TOML).unwrap();
+        cfg.mode = Mode::Observe;
+        let db = Db::open(&dir.join("db")).unwrap();
+        let mut alert = rule(9, RuleAction::Alert, false);
+        alert.severity = ThreatLevel::Critical;
+        let set = RuleSet::compile(vec![alert], &cfg.ladder.steps).unwrap();
+        let rules: RulesHandle = Arc::new(RwLock::new(set));
+        let stats = Arc::new(Stats::new());
+        let enforcer: Arc<dyn Enforcer> = Arc::new(DryRunEnforcer);
+        let geo = crate::geo::empty_handle();
+        process_detection(
+            &db,
+            &cfg,
+            &[],
+            &enforcer,
+            &stats,
+            &rules,
+            &geo,
+            detection("203.0.113.31"),
+            Utc::now(),
+        )
+        .unwrap();
+        let stored = db.recent_detections(1).unwrap();
+        let id = stored[0].id.expect("detection id");
+        assert_eq!(
+            db.detection_severity(id).unwrap().as_deref(),
+            Some("critical")
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn edited_ladder_is_applied_by_the_rules_engine() {
+        let dir = temp_dir("ladder");
+        let mut cfg = Config::parse(Path::new("test.toml"), DEFAULT_CONFIG_TOML).unwrap();
+        cfg.mode = Mode::Enforce;
+        let db = Db::open(&dir.join("db")).unwrap();
+        // The Settings editor stores an explicit strike -> duration table.
+        let steps = vec![
+            crate::ladder::LadderStep {
+                strike: 1,
+                duration: "10m".parse().unwrap(),
+            },
+            crate::ladder::LadderStep {
+                strike: 2,
+                duration: crate::config::BlockDuration::Permanent,
+            },
+        ];
+        db.set_setting(crate::ladder::SETTING_KEY, &serde_json::json!(steps))
+            .unwrap();
+        db.bump_rules_version().unwrap();
+
+        // load_rules compiles the shipped escalate rules with the edited ladder.
+        let set = load_rules(&db, &cfg);
+        let rules: RulesHandle = Arc::new(RwLock::new(set));
+        let geo = crate::geo::empty_handle();
+        let enforcer: Arc<dyn Enforcer> = Arc::new(DryRunEnforcer);
+        let stats = Arc::new(Stats::new());
+        let now = Utc::now();
+        for offset in [0, 1] {
+            process_detection(
+                &db,
+                &cfg,
+                &[],
+                &enforcer,
+                &stats,
+                &rules,
+                &geo,
+                detection("203.0.113.60"),
+                now + chrono::Duration::seconds(offset),
+            )
+            .unwrap();
+        }
+        let block = db
+            .active_block("203.0.113.60".parse().unwrap())
+            .unwrap()
+            .expect("block");
+        assert_eq!(block.strike, 2);
+        assert!(
+            block.is_permanent(),
+            "strike 2 must use the edited permanent step, got {:?}",
+            block.expires_at
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn observe_mode_records_but_does_not_strike() {
         let dir = temp_dir("observe");
         let mut cfg = Config::parse(Path::new("test.toml"), DEFAULT_CONFIG_TOML).unwrap();
@@ -1297,7 +1405,7 @@ mod tests {
         let stats = Arc::new(Stats::new());
         let enforcer: Arc<dyn Enforcer> = Arc::new(DryRunEnforcer);
         let geo = crate::geo::empty_handle();
-        record_detection(
+        process_detection(
             &db,
             &cfg,
             &[],

@@ -4,6 +4,96 @@ All notable changes to RustIPS are recorded here. The project follows
 `MAJOR.MINOR.PATCH`; pre-1.0 minor releases are iterations, and patch releases
 are fixes within an iteration.
 
+## [0.3.22] — 2026-11-27
+
+### Added
+
+- **Three-color RustIPS logo** at the top of the menu: a theme-following
+  shield (`currentColor`), blue radar rings (`#4da3ff`) and the red sweep/hub/
+  node (`#bd101b`), shown beside the wordmark in the sidebar.
+- **Escalation ladder editor in Settings.** The static ladder summary is now an
+  editable table: each row is a free-form strike number plus a duration value
+  with a minutes/hours/days/permanent dropdown. A per-row **Remove** button
+  drops the row from the list and **Add step** appends a blank row;
+  **Save ladder** validates (unique strikes 1..=1000, positive durations),
+  stores the table in SQLite and bumps the rules version, so the Rules Engine
+  recompiles and applies it to every `escalate` action within a second. A reset
+  button returns to the configuration-file defaults. New module `src/ladder.rs`
+  expands the table into the per-strike ladder the engine already uses; the
+  daemon, web dry-run, Strikes page and CLI all compile with the effective
+  ladder.
+- **SVG icons for every menu entry** (Dashboard, Detections, Logs, Rules
+  Engine, History, Strikes, Allowlist, Alerts, Settings, Audit), matching the
+  existing Detectors/Firewall style: 24×24, theme-following `currentColor`
+  strokes with the RustIPS red accent.
+- **WHOIS registration data in IP history.** Any source IP that earns a strike
+  gets a registration lookup: a background collector queries the regional
+  registry over TCP port 43 (following the IANA referral), caches the answer in
+  SQLite (schema v14, `ip_whois`) and shows the network name, organisation,
+  country, address range and abuse contact — plus the raw output — in a new
+  **WHOIS registration** section of the IP history dialog. Lookups are
+  best-effort, rate-limited, refreshed every `[whois] refresh_days` (default 7)
+  and retried after failures; they never block detection or enforcement.
+  Configurable under `[whois]` (enabled by default).
+
+### Changed
+
+- **Disposition is now the Rules Engine.** The flow is named end to end:
+  detectors → Rules Engine → enforcement. Every detector (packet, HTTP and
+  host-log) submits through one entry point, `daemon::process_detection`
+  (formerly `record_detection`), and the engine assesses one common input,
+  `rules::Evaluation` (detection + strike history + GeoIP/ASN), then applies a
+  threat level and a single winning action.
+- `rules::Severity` is now `rules::ThreatLevel` and `Decision.severity` is
+  `Decision.threat_level`. Stored rule documents, the `severity` database
+  columns and webhook payload keys are unchanged for compatibility; the UI
+  labels now read **Threat level**.
+- The **Disposition rules** page and navigation entry are now **Rules Engine**,
+  with a description of the assessment flow and a threat-level column in the
+  dry-run table. The rule table has an explicit **Actions** column that stays
+  pinned to the right edge while the wide table scrolls, so **Edit**,
+  **History** and **Delete** are always visible.
+- Firewall tabs are shorter and say what they filter: **Temp blocks**,
+  **Perm blocks**, **Admin drops**, **Public services**, **Local services**,
+  **Honeypot**. The page now opens with a plain-language summary of the inbound
+  filter order. Tab URLs are unchanged.
+- IP history sections are now boxed cards with their own header bars:
+  **Overview**, **Detection history**, **Block history**, **Strike record**,
+  **WHOIS registration**, **Related log events**.
+- Cargo version is now 0.3.22.
+
+## [0.3.21] — 2026-11-26
+
+### Added
+
+- Severity tabs on **Detections** for **Critical**, **Warning** and **Info**,
+  with counts and an **All** view. Severity is captured from the winning
+  disposition rule when the detection is stored.
+- A persistent **Evidence** dialog for detections. It keeps the full metadata
+  and the linked log event open even while the detections table refreshes.
+- Evidence buttons on IP-history detection and log-event rows, and on the
+  Detections table.
+
+### Fixed
+
+- The Logs page source column now renders the clickable source button instead
+  of escaping its HTML as text.
+
+### Changed
+
+- Schema v13 adds a `severity` column to `detections` (existing rows migrate as
+  `info`).
+- Cargo version is now 0.3.21.
+
+## [0.3.20] — 2026-11-25
+
+### Added
+
+- Themed 24×24 sidebar icons for **Detectors** and **Firewall**. Non-red strokes
+  follow `currentColor` and the shield fill uses the same color with low
+  opacity, so they adapt to the dark/light theme; the red `#bd101b` accents are
+  preserved.
+
 ## [0.3.19] — 2026-11-24
 
 ### Fixed

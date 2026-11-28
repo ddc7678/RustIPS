@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <!-- Strike bolt: outline follows the theme, the charge is RustIPS red. -->
+  <path d="M9 1.5L3.5 9H7.5L6.5 14.5L12.5 6.5H8.5L9 1.5Z"
+        fill="#bd101b"
+        fill-opacity="0.15"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linejoin="round"/>
+  <circle cx="9" cy="1.5" r="1.25" fill="#bd101b"/>
+</svg>
